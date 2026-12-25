@@ -2,14 +2,14 @@ name: FilmIzleIOS
 options:
   bundleIdPrefix: com.filmizle
   deploymentTarget:
-    iOS: "16.0"
+    iOS: "17.0"
   xcodeVersion: "15.0"
 
 targets:
   FilmIzleIOS:
     type: application
     platform: iOS
-    deploymentTarget: "16.0"
+    deploymentTarget: "17.0"
     sources:
       - path: Sources
     resources:

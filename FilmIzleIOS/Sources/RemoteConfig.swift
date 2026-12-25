@@ -47,7 +47,7 @@ final class RemoteConfigManager: ObservableObject {
     @Published var isRefreshing: Bool = false
 
     private let lock = NSLock()
-    private var _sites: RemoteSitesConfig = .fallback
+    private var lockedSites: RemoteSitesConfig = .fallback
 
     var currentAppVersion: String {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
@@ -84,14 +84,14 @@ final class RemoteConfigManager: ObservableObject {
 
     func currentSites() -> RemoteSitesConfig {
         lock.lock()
-        let copy = _sites
+        let copy = lockedSites
         lock.unlock()
         return copy
     }
 
     private func applyPayload(_ payload: RemoteConfigPayload) {
         lock.lock()
-        _sites = payload.sites
+        lockedSites = payload.sites
         lock.unlock()
 
         let hasUpdate = compareVersions(currentAppVersion, payload.version) == .orderedAscending
