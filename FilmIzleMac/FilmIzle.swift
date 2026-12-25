@@ -9,11 +9,100 @@ import CommonCrypto
 
 private let kHomeURL = "https://hdfilmkedisi.com/"
 private let kBaseURL = "https://hdfilmkedisi.com"
-private let kUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15"
+private let kUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 private let kMaxWidth = 2560
 private let kMaxHeight = 1600
 private let kDiziLastNumKey = "FilmIzle.DiziLastDomainNum"
 private let kDiziLastURLKey = "FilmIzle.DiziLastDomainURL"
+
+struct RemoteSitesConfig {
+    var hdfilmkedisi: String
+    var ddizibox: String
+    var dizibox: String
+    var dizilife: String
+    var dizipal: String
+    var dizipalorj: String
+
+    static let fallback = RemoteSitesConfig(
+        hdfilmkedisi: "https://hdfilmkedisi.com",
+        ddizibox: "https://ddizibox.live",
+        dizibox: "https://www.dizibox.live",
+        dizilife: "https://dizi91.life",
+        dizipal: "https://dizipal2169.com",
+        dizipalorj: "https://dizipalorjinal35.com"
+    )
+}
+
+final class RemoteConfigManager {
+    static let shared = RemoteConfigManager()
+    private let remoteURL = URL(string: "https://raw.githubusercontent.com/Reckol17/FilmIzle/main/FilmIzleIOS/sites.json")!
+    private let lock = NSLock()
+    private var cachedSites = RemoteSitesConfig.fallback
+    private var lastFetch: TimeInterval = 0
+
+    var hdFilmKedisiBase: String { currentSites().hdfilmkedisi }
+    var ddiziBoxBase: String { currentSites().ddizibox }
+
+    private func pickHigherNumberedDomain(_ candidate: String, fallback: String, pattern: String) -> String {
+        let candNum = Int(firstRegexMatch(pattern, in: candidate) ?? "") ?? 0
+        let fbNum = Int(firstRegexMatch(pattern, in: fallback) ?? "") ?? 0
+        return (candNum >= fbNum && !candidate.isEmpty) ? candidate : fallback
+    }
+
+    func currentSites(forceRefresh: Bool = false) -> RemoteSitesConfig {
+        let now = Date().timeIntervalSince1970
+        lock.lock()
+        let copy = cachedSites
+        let fresh = !forceRefresh && (now - lastFetch < 600) && lastFetch > 0
+        lock.unlock()
+        if fresh { return copy }
+
+        var safe = RemoteSitesConfig.fallback
+        var req = URLRequest(url: remoteURL)
+        req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.cachePolicy = .reloadIgnoringLocalCacheData
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4
+        cfg.timeoutIntervalForResource = 5
+        let sess = URLSession(configuration: cfg)
+        let sem = DispatchSemaphore(value: 0)
+        sess.dataTask(with: req) { data, resp, _ in
+            defer { sem.signal() }
+            guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let d = data,
+                  let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                  let sites = obj["sites"] as? [String: Any] else { return }
+            let fb = RemoteSitesConfig.fallback
+            if let v = (sites["hdfilmkedisi"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")), v.hasPrefix("http") {
+                safe.hdfilmkedisi = v
+            }
+            if let v = (sites["ddizibox"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")), v.hasPrefix("http"), !v.hasSuffix("ddizibox.icu") {
+                safe.ddizibox = v
+            }
+            if let v = (sites["dizibox"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")), v.hasPrefix("http") {
+                safe.dizibox = v
+            }
+            if let v = (sites["dizilife"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) {
+                safe.dizilife = self.pickHigherNumberedDomain(v, fallback: fb.dizilife, pattern: "dizi(\\d+)\\.life")
+            }
+            if let v = (sites["dizipal"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) {
+                safe.dizipal = self.pickHigherNumberedDomain(v, fallback: fb.dizipal, pattern: "dizipal(\\d+)\\.com")
+            }
+            if let v = (sites["dizipalorj"] as? String)?.trimmingCharacters(in: CharacterSet(charactersIn: "/ ")) {
+                safe.dizipalorj = self.pickHigherNumberedDomain(v, fallback: fb.dizipalorj, pattern: "dizipalorjinal(\\d+)\\.com")
+            }
+        }.resume()
+        _ = sem.wait(timeout: .now() + 4.5)
+        sess.invalidateAndCancel()
+
+        lock.lock()
+        cachedSites = safe
+        lastFetch = now
+        lock.unlock()
+        return safe
+    }
+}
 
 private func base64URLEncode(_ text: String) -> String {
     return Data(text.utf8).base64EncodedString()
@@ -543,6 +632,7 @@ final class DoHClient {
     static let shared = DoHClient()
     private let lock = NSLock()
     private var cache: [String: String] = [:]
+    private var dohRequiredHosts: Set<String> = []
     private let session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 6
@@ -550,9 +640,63 @@ final class DoHClient {
         return URLSession(configuration: cfg)
     }()
 
+    func clearCache() {
+        lock.lock()
+        cache.removeAll()
+        dohRequiredHosts.removeAll()
+        lock.unlock()
+    }
+
+    func markNeedsDoH(_ host: String) {
+        let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty else { return }
+        lock.lock()
+        dohRequiredHosts.insert(h)
+        lock.unlock()
+    }
+
+    func shouldUseDoHFirst(for host: String) -> Bool {
+        let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !h.isEmpty, h != "127.0.0.1", h != "localhost", h != "dns.google", h != "1.1.1.1" else { return false }
+        lock.lock()
+        let known = dohRequiredHosts.contains(h)
+        lock.unlock()
+        if known { return true }
+        if isSystemDNSPoisoned(h) {
+            markNeedsDoH(h)
+            return true
+        }
+        return false
+    }
+
+    private func isSystemDNSPoisoned(_ host: String) -> Bool {
+        var hints = addrinfo()
+        hints.ai_family = AF_INET
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        let status = getaddrinfo(host, nil, &hints, &res)
+        defer { if let r = res { freeaddrinfo(r) } }
+        guard status == 0 else { return true }
+        var cur = res
+        while let ptr = cur {
+            if ptr.pointee.ai_family == AF_INET, let sa = ptr.pointee.ai_addr {
+                var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+                var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+                if inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil {
+                    let ip = String(cString: buf)
+                    if ip.hasPrefix("146.112.61.") || ip == "0.0.0.0" {
+                        return true
+                    }
+                }
+            }
+            cur = ptr.pointee.ai_next
+        }
+        return false
+    }
+
     func resolveIP(for host: String) -> String? {
         let h = host.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !h.isEmpty, h != "127.0.0.1", h != "localhost", h != "dns.google" else { return nil }
+        guard !h.isEmpty, h != "127.0.0.1", h != "localhost", h != "dns.google", h != "1.1.1.1" else { return nil }
         lock.lock()
         if let hit = cache[h] {
             lock.unlock()
@@ -568,6 +712,7 @@ final class DoHClient {
             guard let url = URL(string: dohBase) else { continue }
             var req = URLRequest(url: url)
             req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
             let sem = DispatchSemaphore(value: 0)
             var found: String? = nil
             session.dataTask(with: req) { data, _, _ in
@@ -594,30 +739,59 @@ final class DoHClient {
         return nil
     }
 
-    func fetch(url: URL, referer: String, depth: Int = 0, cookies: [HTTPCookie] = [], extraHeaders: [String: String] = [:]) -> (Data, Int, String, URL)? {
+    func fetch(
+        url: URL,
+        referer: String,
+        depth: Int = 0,
+        cookies: [HTTPCookie] = [],
+        extraHeaders: [String: String] = [:],
+        method: String = "GET",
+        isMedia: Bool = false
+    ) -> (Data, Int, String, URL)? {
         guard depth < 4, let host = url.host, let ip = resolveIP(for: host) else { return nil }
-        let port = url.port ?? 443
+        let port = url.port ?? (url.scheme?.lowercased() == "http" ? 80 : 443)
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/curl")
         var args: [String] = [
-            "-sS", "-L", "--compressed", "--max-time", "10",
+            "-sS", "-L", "--max-time", "10",
             "--resolve", "\(host):\(port):\(ip)",
-            "-A", kUserAgent,
-            "-e", referer,
-            "-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "-H", "Accept-Language: tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7",
-            "-H", "Sec-Fetch-Dest: document",
-            "-H", "Sec-Fetch-Mode: navigate",
-            "-H", "Sec-Fetch-Site: same-origin"
+            "-A", kUserAgent
         ]
+        if method.uppercased() == "HEAD" {
+            args.append("-I")
+        } else if !isMedia {
+            args.append("--compressed")
+        }
+        if !referer.isEmpty {
+            args.append(contentsOf: ["-e", referer])
+        }
+        let hasAccept = extraHeaders.keys.contains { $0.lowercased() == "accept" }
+        if !hasAccept {
+            args.append(contentsOf: ["-H", isMedia ? "Accept: */*" : "Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"])
+        }
+        if !isMedia {
+            args.append(contentsOf: ["-H", "Accept-Language: tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"])
+            let refHost = URL(string: referer)?.host?.lowercased() ?? ""
+            let secSite = (!refHost.isEmpty && refHost == host.lowercased()) ? "same-origin" : "cross-site"
+            if !extraHeaders.keys.contains(where: { $0.lowercased() == "sec-fetch-dest" }) {
+                args.append(contentsOf: ["-H", "Sec-Fetch-Dest: document"])
+            }
+            if !extraHeaders.keys.contains(where: { $0.lowercased() == "sec-fetch-mode" }) {
+                args.append(contentsOf: ["-H", "Sec-Fetch-Mode: navigate"])
+            }
+            if !extraHeaders.keys.contains(where: { $0.lowercased() == "sec-fetch-site" }) {
+                args.append(contentsOf: ["-H", "Sec-Fetch-Site: \(secSite)"])
+            }
+        }
         let hl = host.lowercased()
-        if !cookies.isEmpty {
+        if !cookies.isEmpty && !extraHeaders.keys.contains(where: { $0.lowercased() == "cookie" }) {
             let matching = cookies.filter { hl.contains($0.domain.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()) }
             if !matching.isEmpty, let cVal = HTTPCookie.requestHeaderFields(with: matching)["Cookie"], !cVal.isEmpty {
                 args.append(contentsOf: ["-H", "Cookie: \(cVal)"])
             }
         }
         for (k, v) in extraHeaders {
+            if isMedia && k.lowercased() == "origin" { continue }
             args.append(contentsOf: ["-H", "\(k): \(v)"])
         }
         args.append(contentsOf: [
@@ -637,6 +811,7 @@ final class DoHClient {
         proc.waitUntilExit()
         guard proc.terminationStatus == 0, !data.isEmpty else { return nil }
 
+        markNeedsDoH(host)
         let marker = Data("\n__FI_CURL_META__:".utf8)
         guard let r = data.range(of: marker, options: .backwards) else {
             return (data, 200, "", url)
@@ -671,19 +846,36 @@ final class DoHClient {
 // MARK: - DiziXX.life Automatic Domain Finder
 
 final class DiziDomainFinder {
+    private static var memCache: (String, TimeInterval)? = nil
+    private static let memLock = NSLock()
     private let session: URLSession
 
     init() {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 4
         cfg.timeoutIntervalForResource = 5
+        cfg.urlCache = nil
         self.session = URLSession(configuration: cfg)
     }
 
     private func probe(num: Int) -> (Int, String)? {
         guard let url = URL(string: "https://dizi\(num).life/") else { return nil }
+        let host = url.host?.lowercased() ?? "dizi\(num).life"
+        if DoHClient.shared.shouldUseDoHFirst(for: host) {
+            if let (d, code, _, finalURL) = DoHClient.shared.fetch(url: url, referer: url.absoluteString),
+               code == 200,
+               let body = String(data: d.prefix(25000), encoding: .utf8)?.lowercased(),
+               (body.contains("dizi.life") || body.contains("diziler ve filmler")) {
+                let hostStr = finalURL.host?.lowercased() ?? host
+                let realNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: hostStr) ?? "") ?? num
+                return (realNum, "\(finalURL.scheme ?? "https")://\(hostStr)/")
+            }
+            return nil
+        }
+
         var req = URLRequest(url: url)
         req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
 
         let sem = DispatchSemaphore(value: 0)
         var found: (Int, String)? = nil
@@ -692,15 +884,16 @@ final class DiziDomainFinder {
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200, let d = data else { return }
             let snippet = String(data: d.prefix(25000), encoding: .utf8)?.lowercased() ?? ""
             if snippet.contains("dizi.life") || snippet.contains("diziler ve filmler") {
-                if let finalURL = http.url, let scheme = finalURL.scheme, let host = finalURL.host {
-                    found = (num, "\(scheme)://\(host)/")
+                if let finalURL = http.url, let scheme = finalURL.scheme, let fHost = finalURL.host {
+                    let realNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: fHost.lowercased()) ?? "") ?? num
+                    found = (realNum, "\(scheme)://\(fHost)/")
                 } else {
                     found = (num, "https://dizi\(num).life/")
                 }
             }
         }
         task.resume()
-        if sem.wait(timeout: .now() + 5) == .timedOut {
+        if sem.wait(timeout: .now() + 4.5) == .timedOut {
             task.cancel()
         }
         if let hit = found {
@@ -710,22 +903,31 @@ final class DiziDomainFinder {
            code == 200,
            let body = String(data: d.prefix(25000), encoding: .utf8)?.lowercased(),
            (body.contains("dizi.life") || body.contains("diziler ve filmler")) {
-            let hostStr = finalURL.host?.lowercased() ?? "dizi\(num).life"
+            let hostStr = finalURL.host?.lowercased() ?? host
             let realNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: hostStr) ?? "") ?? num
-            let base = "\(finalURL.scheme ?? "https")://\(hostStr)/"
-            return (realNum, base)
+            return (realNum, "\(finalURL.scheme ?? "https")://\(hostStr)/")
         }
         return nil
     }
 
     func resolveLatestURL() -> String {
+        Self.memLock.lock()
+        if let c = Self.memCache, Date().timeIntervalSince1970 - c.1 < 600 {
+            Self.memLock.unlock()
+            return c.0
+        }
+        Self.memLock.unlock()
+
+        let remoteStr = RemoteConfigManager.shared.currentSites().dizilife
+        let remoteNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: remoteStr) ?? "") ?? 91
         let defaults = UserDefaults.standard
         let savedNum = defaults.integer(forKey: kDiziLastNumKey)
-        let base = savedNum > 0 ? savedNum : 90
+        let base = max(savedNum, remoteNum)
 
         if let hit = probe(num: base) {
             defaults.set(hit.0, forKey: kDiziLastNumKey)
             defaults.set(hit.1, forKey: kDiziLastURLKey)
+            Self.memLock.lock(); Self.memCache = (hit.1, Date().timeIntervalSince1970); Self.memLock.unlock()
             return hit.1
         }
 
@@ -752,14 +954,93 @@ final class DiziDomainFinder {
                 }
             }
         }
-        _ = group.wait(timeout: .now() + 10)
+        _ = group.wait(timeout: .now() + 9)
 
         if let w = winner {
             defaults.set(w.0, forKey: kDiziLastNumKey)
             defaults.set(w.1, forKey: kDiziLastURLKey)
+            Self.memLock.lock(); Self.memCache = (w.1, Date().timeIntervalSince1970); Self.memLock.unlock()
             return w.1
         }
-        return defaults.string(forKey: kDiziLastURLKey) ?? "https://dizi\(base).life/"
+        return defaults.string(forKey: kDiziLastURLKey) ?? (remoteStr.hasSuffix("/") ? remoteStr : "\(remoteStr)/")
+    }
+}
+
+final class DDiziBoxDomainFinder {
+    private static var memCache: (String, TimeInterval)? = nil
+    private static let memLock = NSLock()
+    private let session: URLSession
+
+    init() {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4
+        cfg.timeoutIntervalForResource = 5
+        cfg.urlCache = nil
+        self.session = URLSession(configuration: cfg)
+    }
+
+    func resolveLatestURL() -> String {
+        Self.memLock.lock()
+        if let c = Self.memCache, Date().timeIntervalSince1970 - c.1 < 600 {
+            Self.memLock.unlock()
+            return c.0
+        }
+        Self.memLock.unlock()
+
+        let configured = RemoteConfigManager.shared.ddiziBoxBase
+        var unique: [String] = []
+        for c in [configured, "https://ddizibox.live", "https://ddizibox.icu"] {
+            let trimmed = c.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            if !trimmed.isEmpty && !unique.contains(trimmed) { unique.append(trimmed) }
+        }
+
+        for cand in unique {
+            guard let url = URL(string: cand + "/") else { continue }
+            let host = url.host?.lowercased() ?? ""
+            if DoHClient.shared.shouldUseDoHFirst(for: host) {
+                if let (d, code, _, finalURL) = DoHClient.shared.fetch(url: url, referer: url.absoluteString),
+                   (200...399).contains(code) {
+                    let body = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
+                    if body.contains("ddizibox") || body.contains("dizibox") || body.contains("/dizi/") {
+                        let resolved = "\(finalURL.scheme ?? "https")://\(finalURL.host ?? host)/"
+                        Self.memLock.lock(); Self.memCache = (resolved, Date().timeIntervalSince1970); Self.memLock.unlock()
+                        return resolved
+                    }
+                }
+                continue
+            }
+
+            var req = URLRequest(url: url)
+            req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
+            req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
+            let sem = DispatchSemaphore(value: 0)
+            var hitURL: String? = nil
+            let task = session.dataTask(with: req) { data, resp, _ in
+                defer { sem.signal() }
+                guard let http = resp as? HTTPURLResponse, (200...399).contains(http.statusCode), let d = data else { return }
+                let body = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
+                if body.contains("ddizibox") || body.contains("dizibox") || body.contains("/dizi/") {
+                    let f = http.url ?? url
+                    hitURL = "\(f.scheme ?? "https")://\(f.host ?? host)/"
+                }
+            }
+            task.resume()
+            if sem.wait(timeout: .now() + 4.5) == .timedOut { task.cancel() }
+            if let resolved = hitURL {
+                Self.memLock.lock(); Self.memCache = (resolved, Date().timeIntervalSince1970); Self.memLock.unlock()
+                return resolved
+            }
+            if let (d, code, _, finalURL) = DoHClient.shared.fetch(url: url, referer: url.absoluteString),
+               (200...399).contains(code) {
+                let body = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
+                if body.contains("ddizibox") || body.contains("dizibox") || body.contains("/dizi/") {
+                    let resolved = "\(finalURL.scheme ?? "https")://\(finalURL.host ?? host)/"
+                    Self.memLock.lock(); Self.memCache = (resolved, Date().timeIntervalSince1970); Self.memLock.unlock()
+                    return resolved
+                }
+            }
+        }
+        return (configured.hasSuffix("/") ? configured : "\(configured)/")
     }
 }
 
@@ -779,8 +1060,22 @@ final class DizipalDomainFinder {
 
     private func probe(num: Int) -> (Int, String)? {
         guard let url = URL(string: "https://dizipal\(num).com/") else { return nil }
+        let host = url.host?.lowercased() ?? "dizipal\(num).com"
+        if DoHClient.shared.shouldUseDoHFirst(for: host) {
+            if let (d, code, _, finalURL) = DoHClient.shared.fetch(url: url, referer: url.absoluteString),
+               (200...399).contains(code) {
+                let body = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
+                if body.contains("dizipal") {
+                    let hostStr = finalURL.host?.lowercased() ?? host
+                    let realNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: hostStr) ?? "") ?? num
+                    return (realNum, "\(finalURL.scheme ?? "https")://\(hostStr)/")
+                }
+            }
+            return nil
+        }
         var req = URLRequest(url: url)
         req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", forHTTPHeaderField: "Accept")
         let sem = DispatchSemaphore(value: 0)
         var found: (Int, String)? = nil
         let task = session.dataTask(with: req) { data, resp, _ in
@@ -789,7 +1084,7 @@ final class DizipalDomainFinder {
                 let body = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
                 if body.contains("dizipal") {
                     let finalURL = http.url ?? url
-                    let hostStr = finalURL.host?.lowercased() ?? "dizipal\(num).com"
+                    let hostStr = finalURL.host?.lowercased() ?? host
                     let realNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: hostStr) ?? "") ?? num
                     found = (realNum, "\(finalURL.scheme ?? "https")://\(hostStr)/")
                 }
@@ -805,7 +1100,7 @@ final class DizipalDomainFinder {
            (200...399).contains(code) {
             let body = String(decoding: d.prefix(25000), as: UTF8.self).lowercased()
             if body.contains("dizipal") {
-                let hostStr = finalURL.host?.lowercased() ?? "dizipal\(num).com"
+                let hostStr = finalURL.host?.lowercased() ?? host
                 let realNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: hostStr) ?? "") ?? num
                 return (realNum, "\(finalURL.scheme ?? "https")://\(hostStr)/")
             }
@@ -824,9 +1119,11 @@ final class DizipalDomainFinder {
         }
         Self.memLock.unlock()
 
+        let remoteStr = RemoteConfigManager.shared.currentSites().dizipal
+        let remoteNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: remoteStr) ?? "") ?? 2169
         let defaults = UserDefaults.standard
         let saved = defaults.integer(forKey: lastNumKey)
-        let base = saved >= 2100 ? saved : 2168
+        let base = max(saved >= 2100 ? saved : 2169, remoteNum)
         if let hit = probe(num: base) {
             defaults.set(hit.0, forKey: lastNumKey)
             defaults.set(hit.1, forKey: lastURLKey)
@@ -890,6 +1187,20 @@ final class DizipalOrjDomainFinder {
 
     private func probeDomain(_ num: Int) -> (Int, String)? {
         guard let url = URL(string: "https://dizipalorjinal\(num).com/") else { return nil }
+        let host = url.host?.lowercased() ?? "dizipalorjinal\(num).com"
+        if DoHClient.shared.shouldUseDoHFirst(for: host) {
+            if let (d, code, _, finalURL) = DoHClient.shared.fetch(url: url, referer: url.absoluteString),
+               (200...399).contains(code) {
+                let body = String(decoding: d.prefix(32000), as: UTF8.self).lowercased()
+                if body.contains("dizipal") || body.contains("diziler") {
+                    let hostStr = finalURL.host?.lowercased() ?? host
+                    let hostNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: hostStr) ?? "") ?? num
+                    let realNum = extractBestOrjNum(body, fallback: hostNum)
+                    return (realNum, "https://dizipalorjinal\(realNum).com/")
+                }
+            }
+            return nil
+        }
         var req = URLRequest(url: url)
         req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("text/html,application/xhtml+xml,*/*;q=0.8", forHTTPHeaderField: "Accept")
@@ -902,7 +1213,7 @@ final class DizipalOrjDomainFinder {
                 let body = String(decoding: d.prefix(32000), as: UTF8.self).lowercased()
                 if body.contains("dizipal") || body.contains("diziler") {
                     let finalURL = http.url ?? url
-                    let hostStr = finalURL.host?.lowercased() ?? "dizipalorjinal\(num).com"
+                    let hostStr = finalURL.host?.lowercased() ?? host
                     let hostNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: hostStr) ?? "") ?? num
                     let realNum = self.extractBestOrjNum(body, fallback: hostNum)
                     out = (realNum, "https://dizipalorjinal\(realNum).com/")
@@ -919,7 +1230,7 @@ final class DizipalOrjDomainFinder {
            (200...399).contains(code) {
             let body = String(decoding: d.prefix(32000), as: UTF8.self).lowercased()
             if body.contains("dizipal") || body.contains("diziler") {
-                let hostStr = finalURL.host?.lowercased() ?? "dizipalorjinal\(num).com"
+                let hostStr = finalURL.host?.lowercased() ?? host
                 let hostNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: hostStr) ?? "") ?? num
                 let realNum = extractBestOrjNum(body, fallback: hostNum)
                 return (realNum, "https://dizipalorjinal\(realNum).com/")
@@ -939,8 +1250,10 @@ final class DizipalOrjDomainFinder {
         }
         Self.memLock.unlock()
 
+        let remoteStr = RemoteConfigManager.shared.currentSites().dizipalorj
+        let remoteNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: remoteStr) ?? "") ?? 35
         let saved = defaults.integer(forKey: lastNumKey)
-        let base = saved >= 34 ? saved : 34
+        let base = max(saved >= 34 ? saved : 35, remoteNum)
         if let hit = probeDomain(base) {
             defaults.set(hit.0, forKey: lastNumKey)
             defaults.set(hit.1, forKey: lastURLKey)
@@ -979,8 +1292,10 @@ final class DizipalOrjDomainFinder {
 
 final class LocalProxyServer {
     let rootDir: URL
+    private let stateLock = NSLock()
     private(set) var port: UInt16 = 0
     private var listenFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
     private var running = false
     private let acceptQueue = DispatchQueue(label: "com.local.filmizle.proxy.accept", qos: .userInitiated)
     private let workerQueue = DispatchQueue(label: "com.local.filmizle.proxy.worker", qos: .userInitiated, attributes: .concurrent)
@@ -989,6 +1304,9 @@ final class LocalProxyServer {
     private let authLock = NSLock()
     private var upstreamCookieHeader = ""
     private var upstreamReferer = ""
+    private var sessionAuth: [String: (cookieHeader: String, referer: String)] = [:]
+
+    var allowLoopbackUpstream = false
 
     init() {
         let base = FileManager.default.temporaryDirectory.appendingPathComponent("FilmIzleMac", isDirectory: true)
@@ -1005,27 +1323,66 @@ final class LocalProxyServer {
         self.urlSession = URLSession(configuration: cfg)
     }
 
-    func setUpstreamAuth(cookieHeader: String, referer: String) {
+    func setUpstreamAuth(sessionID: String? = nil, cookieHeader: String, referer: String) {
         authLock.lock()
-        upstreamCookieHeader = cookieHeader
-        upstreamReferer = referer
+        if let sid = sessionID, !sid.isEmpty {
+            sessionAuth[sid] = (cookieHeader, referer)
+        } else {
+            upstreamCookieHeader = cookieHeader
+            upstreamReferer = referer
+        }
         authLock.unlock()
     }
 
-    private func getUpstreamAuth() -> (String, String) {
+    private func getUpstreamAuth(for sessionID: String?) -> (String, String) {
         authLock.lock()
-        let pair = (upstreamCookieHeader, upstreamReferer)
+        let pair: (String, String)
+        if let sid = sessionID, !sid.isEmpty, let scoped = sessionAuth[sid] {
+            pair = scoped
+        } else {
+            pair = (upstreamCookieHeader, upstreamReferer)
+        }
         authLock.unlock()
         return pair
     }
 
+    var isRunning: Bool {
+        stateLock.lock()
+        let ok = running && port > 0 && listenFD >= 0 && acceptSource != nil
+        stateLock.unlock()
+        return ok
+    }
+
+    @discardableResult
+    func ensureRunning() -> Bool {
+        try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        if isRunning { return true }
+        return start()
+    }
+
+    @discardableResult
     func start() -> Bool {
-        if running { return true }
+        stateLock.lock()
+        if running && port > 0 && listenFD >= 0 && acceptSource != nil {
+            stateLock.unlock()
+            try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+            return true
+        }
+        stateLock.unlock()
+
+        try? FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        signal(SIGPIPE, SIG_IGN)
+
         let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
         guard fd >= 0 else { return false }
 
         var yes: Int32 = 1
         setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
@@ -1050,31 +1407,69 @@ final class LocalProxyServer {
                 Darwin.getsockname(fd, sa, &actualLen)
             }
         }
-        guard nameResult == 0, Darwin.listen(fd, 64) == 0 else {
+        let boundPort = UInt16(bigEndian: actualAddr.sin_port)
+        guard nameResult == 0, boundPort > 0, Darwin.listen(fd, 128) == 0 else {
             Darwin.close(fd)
             return false
         }
 
-        self.listenFD = fd
-        self.port = UInt16(bigEndian: actualAddr.sin_port)
-        self.running = true
-
-        acceptQueue.async { [weak self] in
-            self?.acceptLoop()
+        let source = DispatchSource.makeReadSource(fileDescriptor: fd, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.acceptPendingConnections(on: fd)
         }
+        source.setCancelHandler {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+
+        stateLock.lock()
+        if running && port > 0 && listenFD >= 0 && acceptSource != nil {
+            stateLock.unlock()
+            source.cancel()
+            return true
+        }
+        self.listenFD = fd
+        self.port = boundPort
+        self.acceptSource = source
+        self.running = true
+        stateLock.unlock()
+
+        source.resume()
         return true
     }
 
     func stop() {
+        stateLock.lock()
+        let src = acceptSource
+        let fd = listenFD
         running = false
-        if listenFD >= 0 {
-            Darwin.close(listenFD)
-            listenFD = -1
+        port = 0
+        listenFD = -1
+        acceptSource = nil
+        stateLock.unlock()
+
+        if let src = src {
+            src.cancel()
+        } else if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
         }
+    }
+
+    func shutdownAndCleanup() {
+        stop()
+        authLock.lock()
+        upstreamCookieHeader = ""
+        upstreamReferer = ""
+        sessionAuth.removeAll()
+        authLock.unlock()
         try? FileManager.default.removeItem(at: rootDir)
     }
 
     func cleanupOld(keeping sessionID: String) {
+        authLock.lock()
+        sessionAuth = sessionAuth.filter { $0.key == sessionID }
+        authLock.unlock()
         let fm = FileManager.default
         guard let items = try? fm.contentsOfDirectory(at: rootDir, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
         for item in items where item.lastPathComponent != sessionID {
@@ -1093,25 +1488,41 @@ final class LocalProxyServer {
         return URL(string: "http://127.0.0.1:\(port)/\(sessionID)/master.m3u8")!
     }
 
-    func proxySegmentURL(for remoteURL: String, route: String = "seg.ts") -> String {
+    func proxySegmentURL(for remoteURL: String, route: String = "seg.ts", sessionID: String? = nil) -> String {
+        if let sid = sessionID, !sid.isEmpty {
+            let encSid = sid.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? sid
+            return "http://127.0.0.1:\(port)/\(route)?s=\(encSid)&u=\(base64URLEncode(remoteURL))"
+        }
         return "http://127.0.0.1:\(port)/\(route)?u=\(base64URLEncode(remoteURL))"
     }
 
-    private func acceptLoop() {
-        while running && listenFD >= 0 {
+    private func acceptPendingConnections(on fd: Int32) {
+        while true {
+            stateLock.lock()
+            let active = running && listenFD == fd
+            stateLock.unlock()
+            guard active else { break }
+
             var clientAddr = sockaddr_in()
             var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
             let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr -> Int32 in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &clientLen)
+                    Darwin.accept(fd, sa, &clientLen)
                 }
             }
             if clientFD < 0 {
-                if !running { break }
-                continue
+                if errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR { break }
+                break
             }
             var one: Int32 = 1
             setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+            var tv = timeval(tv_sec: 15, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            let cFlags = fcntl(clientFD, F_GETFL, 0)
+            if cFlags >= 0 && (cFlags & O_NONBLOCK) != 0 {
+                _ = fcntl(clientFD, F_SETFL, cFlags & ~O_NONBLOCK)
+            }
             workerQueue.async { [weak self] in
                 self?.handleClient(fd: clientFD)
             }
@@ -1240,11 +1651,12 @@ final class LocalProxyServer {
 
     private func handleSegmentProxy(fd: Int32, route: String, query: String, rangeHeader: String?, isHead: Bool) {
         var encoded: String? = nil
+        var sessionID: String? = nil
         for pair in query.components(separatedBy: "&") {
             let kv = pair.components(separatedBy: "=")
-            if kv.count == 2 && kv[0] == "u" {
-                encoded = kv[1]
-                break
+            if kv.count == 2 {
+                if kv[0] == "u" { encoded = kv[1] }
+                else if kv[0] == "s" { sessionID = kv[1].removingPercentEncoding ?? kv[1] }
             }
         }
         guard let enc = encoded,
@@ -1252,67 +1664,103 @@ final class LocalProxyServer {
               let remoteURL = URL(string: remoteStr),
               let scheme = remoteURL.scheme?.lowercased(),
               (scheme == "https" || scheme == "http"),
-              let host = remoteURL.host?.lowercased(),
-              host != "127.0.0.1" && host != "localhost" else {
+              let host = remoteURL.host?.lowercased() else {
             sendResponse(fd: fd, status: 400, reason: "Bad Request", headers: [:], body: Data(), isHead: isHead)
             return
         }
 
-        var req = URLRequest(url: remoteURL)
-        req.httpMethod = isHead ? "HEAD" : "GET"
-        req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
-        let (cookieHdr, ref) = getUpstreamAuth()
-        if host.contains("hdfilmkedisi") && !cookieHdr.isEmpty {
-            req.setValue(cookieHdr, forHTTPHeaderField: "Cookie")
-        }
-        if !ref.isEmpty {
-            req.setValue(ref, forHTTPHeaderField: "Referer")
-        }
-        if let rng = rangeHeader {
-            req.setValue(rng, forHTTPHeaderField: "Range")
-        }
-
-        var fetchedData: Data? = nil
-        var fetchedResp: HTTPURLResponse? = nil
-
-        for attempt in 0...4 {
-            let sem = DispatchSemaphore(value: 0)
-            var tryData: Data? = nil
-            var tryResp: HTTPURLResponse? = nil
-            let task = urlSession.dataTask(with: req) { data, resp, _ in
-                tryData = data
-                tryResp = resp as? HTTPURLResponse
-                sem.signal()
-            }
-            task.resume()
-            if sem.wait(timeout: .now() + 15) == .timedOut {
-                task.cancel()
-                if attempt < 4 {
-                    Thread.sleep(forTimeInterval: 0.15)
-                    continue
-                }
-                sendResponse(fd: fd, status: 504, reason: "Gateway Timeout", headers: [:], body: Data(), isHead: isHead)
+        let isLoopback = (host == "127.0.0.1" || host == "localhost" || host == "::1")
+        if isLoopback {
+            guard allowLoopbackUpstream, remoteURL.port != Int(self.port) else {
+                sendResponse(fd: fd, status: 400, reason: "Bad Request", headers: [:], body: Data(), isHead: isHead)
                 return
             }
-            if let r = tryResp, r.statusCode < 500 {
-                fetchedData = tryData
-                fetchedResp = r
-                break
+        }
+
+        var upstreamHeaders: [String: String] = ["User-Agent": kUserAgent, "Accept": "*/*"]
+        let (cookieHdr, ref) = getUpstreamAuth(for: sessionID)
+        if host.contains("hdfilmkedisi") && !cookieHdr.isEmpty {
+            upstreamHeaders["Cookie"] = cookieHdr
+        }
+        if !ref.isEmpty {
+            upstreamHeaders["Referer"] = ref
+        }
+        if let rng = rangeHeader {
+            upstreamHeaders["Range"] = rng
+        }
+
+        let methodStr = isHead ? "HEAD" : "GET"
+        var fetchedData: Data? = nil
+        var fetchedStatus: Int? = nil
+        var upCT = ""
+        var fetchedCR: String? = nil
+        var fetchedCL: String? = nil
+
+        let useDoHFirst = (!isLoopback && scheme == "https" && DoHClient.shared.shouldUseDoHFirst(for: host))
+        if useDoHFirst {
+            for attempt in 0...2 {
+                if let (d, code, ct, _) = DoHClient.shared.fetch(url: remoteURL, referer: ref, extraHeaders: upstreamHeaders, method: methodStr, isMedia: true) {
+                    fetchedStatus = code
+                    fetchedData = d
+                    upCT = ct.lowercased()
+                    if code < 500 { break }
+                }
+                if attempt < 2 { Thread.sleep(forTimeInterval: 0.15) }
             }
-            fetchedData = tryData
-            fetchedResp = tryResp
-            if attempt < 4 {
-                Thread.sleep(forTimeInterval: 0.15)
+        } else {
+            var req = URLRequest(url: remoteURL)
+            req.httpMethod = methodStr
+            for (k, v) in upstreamHeaders { req.setValue(v, forHTTPHeaderField: k) }
+
+            var hadNetworkFailure = false
+            for attempt in 0...2 {
+                let sem = DispatchSemaphore(value: 0)
+                var tryData: Data? = nil
+                var tryResp: HTTPURLResponse? = nil
+                var tryErr: Error? = nil
+                let task = urlSession.dataTask(with: req) { data, resp, err in
+                    tryData = data
+                    tryResp = resp as? HTTPURLResponse
+                    tryErr = err
+                    sem.signal()
+                }
+                task.resume()
+                if sem.wait(timeout: .now() + 9) == .timedOut {
+                    task.cancel()
+                    hadNetworkFailure = true
+                    if attempt < 2 { Thread.sleep(forTimeInterval: 0.15); continue }
+                    break
+                }
+                if tryErr != nil || tryResp == nil {
+                    hadNetworkFailure = true
+                    if attempt < 2 { Thread.sleep(forTimeInterval: 0.15); continue }
+                    break
+                }
+                if let r = tryResp {
+                    fetchedStatus = r.statusCode
+                    fetchedData = tryData
+                    upCT = (r.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                    fetchedCR = r.value(forHTTPHeaderField: "Content-Range")
+                    fetchedCL = r.value(forHTTPHeaderField: "Content-Length")
+                    if r.statusCode < 500 { break }
+                }
+                if attempt < 2 { Thread.sleep(forTimeInterval: 0.15) }
+            }
+
+            if fetchedStatus == nil && hadNetworkFailure && !isLoopback && scheme == "https" {
+                if let (d, code, ct, _) = DoHClient.shared.fetch(url: remoteURL, referer: ref, extraHeaders: upstreamHeaders, method: methodStr, isMedia: true) {
+                    fetchedStatus = code
+                    fetchedData = d
+                    upCT = ct.lowercased()
+                }
             }
         }
 
-        guard let httpResp = fetchedResp else {
+        guard let status = fetchedStatus else {
             sendResponse(fd: fd, status: 502, reason: "Bad Gateway", headers: [:], body: Data(), isHead: isHead)
             return
         }
 
-        let status = httpResp.statusCode
-        let upCT = (httpResp.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let contentType: String
         if route == "/seg.key" {
             contentType = "application/octet-stream"
@@ -1329,10 +1777,10 @@ final class LocalProxyServer {
             "Accept-Ranges": "bytes",
             "Cache-Control": "public, max-age=3600"
         ]
-        if let cr = httpResp.value(forHTTPHeaderField: "Content-Range") {
+        if let cr = fetchedCR {
             headers["Content-Range"] = cr
         }
-        if isHead, let cl = httpResp.value(forHTTPHeaderField: "Content-Length") {
+        if isHead, let cl = fetchedCL {
             headers["Content-Length"] = cl
         }
         let body = isHead ? Data() : (fetchedData ?? Data())
@@ -1403,13 +1851,40 @@ final class StreamExtractor {
     }
 
     private func syncGet(url: URL, referer: String, retries: Int = 1, extraHeaders: [String: String] = [:]) throws -> (Data, String) {
+        let host = url.host?.lowercased() ?? ""
+        let refHost = URL(string: referer)?.host?.lowercased() ?? ""
+        let secSite = (!host.isEmpty && host == refHost) ? "same-origin" : "cross-site"
+        let useDoHFirst = (url.scheme?.lowercased() == "https" && DoHClient.shared.shouldUseDoHFirst(for: host))
         var lastError: Error? = nil
         for attempt in 0...retries {
+            if useDoHFirst {
+                if let (d, code, ct, _) = DoHClient.shared.fetch(url: url, referer: referer, cookies: self.cookieStorage.cookies ?? [], extraHeaders: extraHeaders) {
+                    if code >= 500 && attempt < retries {
+                        Thread.sleep(forTimeInterval: 0.4)
+                        continue
+                    }
+                    guard (200...299).contains(code) else {
+                        throw ExtractionError("HTTP \(code) hatası.")
+                    }
+                    return (d, ct)
+                }
+                lastError = ExtractionError("Bağlantı zaman aşımına uğradı.")
+                if attempt < retries {
+                    Thread.sleep(forTimeInterval: 0.4)
+                    continue
+                }
+                throw lastError!
+            }
+
             var req = URLRequest(url: url)
             req.httpMethod = "GET"
             req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
             req.setValue(referer, forHTTPHeaderField: "Referer")
+            req.setValue("*/*", forHTTPHeaderField: "Accept")
             req.setValue("tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7", forHTTPHeaderField: "Accept-Language")
+            req.setValue("empty", forHTTPHeaderField: "Sec-Fetch-Dest")
+            req.setValue("cors", forHTTPHeaderField: "Sec-Fetch-Mode")
+            req.setValue(secSite, forHTTPHeaderField: "Sec-Fetch-Site")
             for (k, v) in extraHeaders {
                 req.setValue(v, forHTTPHeaderField: k)
             }
@@ -1513,7 +1988,7 @@ final class StreamExtractor {
         return obj
     }
 
-    private func rewritePlaylistSegments(_ text: String, proxy: LocalProxyServer, baseURL: String = kBaseURL, forceProxy: Bool = false) -> (String, Bool) {
+    private func rewritePlaylistSegments(_ text: String, proxy: LocalProxyServer, baseURL: String = kBaseURL, forceProxy: Bool = false, sessionID: String? = nil) -> (String, Bool) {
         let usesFMP4 = text.contains("#EXT-X-MAP:")
         let route = usesFMP4 ? "seg.mp4" : "seg.ts"
         let lines = text.components(separatedBy: CharacterSet.newlines)
@@ -1524,13 +1999,13 @@ final class StreamExtractor {
             if line.isEmpty { continue }
             if line.hasPrefix("#EXT-X-KEY:") {
                 if let uri = firstRegexMatch("URI=\"([^\"]+)\"", in: line), let abs = absURL(uri, baseURL: baseURL) {
-                    let proxied = proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.key")
+                    let proxied = proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.key", sessionID: sessionID)
                     line = line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(proxied)\"")
                 }
                 out.append(line)
             } else if line.hasPrefix("#EXT-X-MAP:") {
                 if let uri = firstRegexMatch("URI=\"([^\"]+)\"", in: line), let abs = absURL(uri, baseURL: baseURL) {
-                    let proxied = proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.mp4")
+                    let proxied = proxy.proxySegmentURL(for: abs.absoluteString, route: "seg.mp4", sessionID: sessionID)
                     line = line.replacingOccurrences(of: "URI=\"\(uri)\"", with: "URI=\"\(proxied)\"")
                 }
                 out.append(line)
@@ -1538,7 +2013,7 @@ final class StreamExtractor {
                 let isRel = !line.hasPrefix("http://") && !line.hasPrefix("https://")
                 if let abs = absURL(line, baseURL: baseURL) {
                     if forceProxy || isRel {
-                        out.append(proxy.proxySegmentURL(for: abs.absoluteString, route: route))
+                        out.append(proxy.proxySegmentURL(for: abs.absoluteString, route: route, sessionID: sessionID))
                     } else {
                         out.append(abs.absoluteString)
                     }
@@ -1953,7 +2428,7 @@ final class StreamExtractor {
             return parseMaxResolution(masterText: mTxt)
         }
         if host.contains("ddizibox.") {
-            let origin = "\(url.scheme ?? "https")://\(url.host ?? "ddizibox.icu")/"
+            let origin = "\(url.scheme ?? "https")://\(url.host ?? "ddizibox.live")/"
             guard let (pb, _) = try? syncGet(url: url, referer: origin, retries: 0),
                   let pHTML = String(data: pb, encoding: .utf8),
                   let pv = firstRegexMatch("data-pv=[\"']([^\"']+)[\"']", in: pHTML) else { return (0, 0) }
@@ -2098,11 +2573,11 @@ final class StreamExtractor {
             throw ExtractionError(errMsg)
         }
 
-        // 3) Fetch /embed/<token> HTML & sync auth headers into LocalProxyServer (for Kedi Yedek fMP4)
+        // 3) Fetch /embed/<token> HTML
         let (embedData, _) = try syncGet(url: embedURL, referer: cleanURLString)
         let embedHTML = String(data: embedData, encoding: .utf8) ?? ""
         let normEmbed = unescapeRSC(embedHTML)
-        proxy.setUpstreamAuth(cookieHeader: cookieHeaderForHDFilmKedisi(), referer: embedURL.absoluteString)
+        let hfkCookieHeader = cookieHeaderForHDFilmKedisi()
 
         let masterRel = firstRegexMatch("\"masterUrl\"\\s*:\\s*\"(/api/stream/[A-Za-z0-9_-]+)\"", in: normEmbed)
         var textTracks: [[String: Any]] = []
@@ -2169,13 +2644,14 @@ final class StreamExtractor {
             validMaster: validMaster,
             masterBaseURL: kBaseURL,
             embedReferer: embedURL.absoluteString,
+            cookieHeader: hfkCookieHeader,
             slug: slug,
             title: title,
             sourceLabel: "Kedi Player",
             initialTracks: textTracks,
             pageURLString: cleanURLString,
             proxy: proxy,
-            forceProxy: false
+            forceProxy: true
         )
     }
 
@@ -2393,7 +2869,6 @@ final class StreamExtractor {
             if !t.isEmpty { title = t }
         }
 
-        proxy.setUpstreamAuth(cookieHeader: "", referer: embedRef)
         let (mData, _) = try syncGet(url: validMasterURL, referer: embedRef)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -2405,6 +2880,7 @@ final class StreamExtractor {
             validMaster: masterText,
             masterBaseURL: validMasterURL.absoluteString,
             embedReferer: embedRef,
+            cookieHeader: "",
             slug: slug,
             title: title,
             sourceLabel: "DiziPAL Orj",
@@ -2445,7 +2921,6 @@ final class StreamExtractor {
             if !t.isEmpty { title = t }
         }
 
-        proxy.setUpstreamAuth(cookieHeader: "", referer: embedRef)
         let (mData, _) = try syncGet(url: validMasterURL, referer: embedRef)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -2457,6 +2932,7 @@ final class StreamExtractor {
             validMaster: masterText,
             masterBaseURL: validMasterURL.absoluteString,
             embedReferer: embedRef,
+            cookieHeader: "",
             slug: slug,
             title: title,
             sourceLabel: "DiziPAL",
@@ -2497,7 +2973,6 @@ final class StreamExtractor {
             if !t.isEmpty { title = t }
         }
 
-        proxy.setUpstreamAuth(cookieHeader: "", referer: playerURL.absoluteString)
         let (mData, _) = try syncGet(url: masterURL, referer: playerURL.absoluteString)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -2509,6 +2984,7 @@ final class StreamExtractor {
             validMaster: masterText,
             masterBaseURL: masterURL.absoluteString,
             embedReferer: playerURL.absoluteString,
+            cookieHeader: "",
             slug: slug,
             title: title,
             sourceLabel: "Dizi.life",
@@ -2589,7 +3065,6 @@ final class StreamExtractor {
             if !t.isEmpty { title = t }
         }
 
-        proxy.setUpstreamAuth(cookieHeader: "", referer: embedURL.absoluteString)
         let (mData, _) = try syncGet(url: masterURL, referer: embedURL.absoluteString)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -2601,6 +3076,7 @@ final class StreamExtractor {
             validMaster: masterText,
             masterBaseURL: masterURL.absoluteString,
             embedReferer: embedURL.absoluteString,
+            cookieHeader: "",
             slug: slug,
             title: title,
             sourceLabel: "DiziBOX",
@@ -2613,7 +3089,7 @@ final class StreamExtractor {
 
     private func extractDDiziBOX(pageURL: URL, proxy: LocalProxyServer) throws -> MovieStreamResult {
         let pageStr = pageURL.absoluteString
-        let origin = "\(pageURL.scheme ?? "https")://\(pageURL.host ?? "ddizibox.icu")/"
+        let origin = "\(pageURL.scheme ?? "https")://\(pageURL.host ?? "ddizibox.live")/"
         let (pageData, _) = try syncGet(url: pageURL, referer: origin)
         let pageHTML = String(data: pageData, encoding: .utf8) ?? ""
 
@@ -2662,7 +3138,6 @@ final class StreamExtractor {
             if !t.isEmpty { title = t }
         }
 
-        proxy.setUpstreamAuth(cookieHeader: "", referer: playerURL.absoluteString)
         let (mData, _) = try syncGet(url: streamURL, referer: playerURL.absoluteString)
         let masterText = String(data: mData, encoding: .utf8) ?? ""
         guard masterText.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("#EXTM3U") else {
@@ -2674,6 +3149,7 @@ final class StreamExtractor {
             validMaster: masterText,
             masterBaseURL: streamURL.absoluteString,
             embedReferer: playerURL.absoluteString,
+            cookieHeader: "",
             slug: slug.isEmpty ? "ddizibox" : slug,
             title: title,
             sourceLabel: "DDiziBOX",
@@ -2688,6 +3164,7 @@ final class StreamExtractor {
         validMaster: String,
         masterBaseURL: String,
         embedReferer: String,
+        cookieHeader: String,
         slug: String,
         title: String,
         sourceLabel: String,
@@ -2697,6 +3174,7 @@ final class StreamExtractor {
         forceProxy: Bool
     ) throws -> MovieStreamResult {
         let sessionID = "\(slugifyTurkish(slug))_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6))"
+        proxy.setUpstreamAuth(sessionID: sessionID, cookieHeader: cookieHeader, referer: embedReferer)
         let sessionDir = proxy.rootDir.appendingPathComponent(sessionID, isDirectory: true)
         try FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
 
@@ -2721,7 +3199,7 @@ final class StreamExtractor {
                    let aURL = absURL(uri, baseURL: masterBaseURL) {
                     let (aData, _) = try syncGet(url: aURL, referer: embedReferer)
                     let aText = String(data: aData, encoding: .utf8) ?? ""
-                    let (rewrittenAudio, aFMP4) = rewritePlaylistSegments(aText, proxy: proxy, baseURL: aURL.absoluteString, forceProxy: forceProxy)
+                    let (rewrittenAudio, aFMP4) = rewritePlaylistSegments(aText, proxy: proxy, baseURL: aURL.absoluteString, forceProxy: forceProxy, sessionID: sessionID)
                     usesFMP4 = usesFMP4 || aFMP4
                     let localName = "audio_\(audioLines.count).m3u8"
                     try rewrittenAudio.write(to: sessionDir.appendingPathComponent(localName), atomically: true, encoding: .utf8)
@@ -2768,7 +3246,7 @@ final class StreamExtractor {
             guard validMaster.contains("#EXTINF:") else {
                 throw ExtractionError("Video kalitesi bulunamadı.")
             }
-            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(validMaster, proxy: proxy, baseURL: masterBaseURL, forceProxy: forceProxy)
+            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(validMaster, proxy: proxy, baseURL: masterBaseURL, forceProxy: forceProxy, sessionID: sessionID)
             usesFMP4 = usesFMP4 || vFMP4
             try rewrittenVideo.write(to: sessionDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
         } else {
@@ -2787,7 +3265,7 @@ final class StreamExtractor {
             }
             let (vData, _) = try syncGet(url: bestVideoURL, referer: embedReferer)
             let vText = String(data: vData, encoding: .utf8) ?? ""
-            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(vText, proxy: proxy, baseURL: bestVideoURL.absoluteString, forceProxy: forceProxy)
+            let (rewrittenVideo, vFMP4) = rewritePlaylistSegments(vText, proxy: proxy, baseURL: bestVideoURL.absoluteString, forceProxy: forceProxy, sessionID: sessionID)
             usesFMP4 = usesFMP4 || vFMP4
             try rewrittenVideo.write(to: sessionDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
             streamInf = best.inf
@@ -2976,6 +3454,7 @@ final class WebViewHTMLFetcher: NSObject, WKNavigationDelegate {
 
 final class CatalogService {
     private let diziFinder = DiziDomainFinder()
+    private let ddiziFinder = DDiziBoxDomainFinder()
     private let dizipalFinder = DizipalDomainFinder()
     private let dizipalOrjFinder = DizipalOrjDomainFinder()
 
@@ -2996,6 +3475,12 @@ final class CatalogService {
 
     private func fetchHTML(_ urlString: String, referer: String, cookies: [HTTPCookie] = []) -> String? {
         guard let url = URL(string: urlString) else { return nil }
+        let host = url.host?.lowercased() ?? ""
+        if url.scheme?.lowercased() == "https", DoHClient.shared.shouldUseDoHFirst(for: host) {
+            if let (d, code, _, _) = DoHClient.shared.fetch(url: url, referer: referer, cookies: cookies), (200...299).contains(code) {
+                return String(decoding: d, as: UTF8.self)
+            }
+        }
         var req = URLRequest(url: url)
         req.setValue(kUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue(referer, forHTTPHeaderField: "Referer")
@@ -3263,8 +3748,9 @@ final class CatalogService {
         grp.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             defer { grp.leave() }
-            if let dbHTML = self.fetchHTML("https://ddizibox.icu/", referer: "https://ddizibox.icu/") {
-                var parsed = Array(self.parseCards(dbHTML, domainURL: "https://ddizibox.icu/", searchOnly: false).prefix(18))
+            let ddURL = self.ddiziFinder.resolveLatestURL()
+            if let dbHTML = self.fetchHTML(ddURL, referer: ddURL) {
+                var parsed = Array(self.parseCards(dbHTML, domainURL: ddURL, searchOnly: false).prefix(18))
                 for i in parsed.indices {
                     let m = (parsed[i]["meta"] as? String) ?? ""
                     parsed[i]["meta"] = m.isEmpty ? "DDiziBOX" : "\(m) · DDiziBOX"
@@ -3362,8 +3848,10 @@ final class CatalogService {
         group.enter()
         DispatchQueue.global(qos: .userInitiated).async {
             defer { group.leave() }
-            if let html = self.fetchHTML("https://ddizibox.icu/ara?q=\(encQ)", referer: "https://ddizibox.icu/") {
-                var parsed = Array(self.parseCards(html, domainURL: "https://ddizibox.icu/", searchOnly: false).prefix(25))
+            let ddURL = self.ddiziFinder.resolveLatestURL()
+            let ddBase = ddURL.hasSuffix("/") ? String(ddURL.dropLast()) : ddURL
+            if let html = self.fetchHTML("\(ddBase)/ara?q=\(encQ)", referer: ddURL) {
+                var parsed = Array(self.parseCards(html, domainURL: ddURL, searchOnly: false).prefix(25))
                 for i in parsed.indices {
                     let m = (parsed[i]["meta"] as? String) ?? ""
                     parsed[i]["meta"] = m.isEmpty ? "DDiziBOX" : "\(m) · DDiziBOX"
@@ -4309,7 +4797,7 @@ private let kMacPopupBlockJS = """
             /(?:^|\\.)dizipal\\d*\\.com$/.test(h) ||
             /(?:^|\\.)dizipalorjinal\\d*\\.com$/.test(h) ||
             h.endsWith('dizibox.live') ||
-            h.endsWith('ddizibox.icu');
+            /(?:^|\\.)ddizibox\\.(?:live|icu|com|net|org|tv)$/.test(h);
     };
     const handler = (e) => {
         const a = e.target && e.target.closest ? e.target.closest('a') : null;
@@ -4850,6 +5338,7 @@ final class BrowserViewController: NSViewController, WKNavigationDelegate, WKUID
 
     private let proxy: LocalProxyServer
     private let diziFinder = DiziDomainFinder()
+    private let ddiziFinder = DDiziBoxDomainFinder()
     private let dizipalFinder = DizipalDomainFinder()
     private let dizipalOrjFinder = DizipalOrjDomainFinder()
     private let catalog = CatalogService()
@@ -5055,8 +5544,17 @@ final class BrowserViewController: NSViewController, WKNavigationDelegate, WKUID
     }
 
     @objc private func openDDiziBOX() {
-        setStatus("DDiziBOX açılıyor (reklam engelli)...")
-        loadURL("https://ddizibox.icu/")
+        sitesPopup.isEnabled = false
+        setStatus("Güncel DDiziBOX adresi otomatik aranıyor...")
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let target = self.ddiziFinder.resolveLatestURL()
+            DispatchQueue.main.async {
+                self.sitesPopup.isEnabled = true
+                self.setStatus("Açılıyor: \(target) (pop-up engelli)")
+                self.loadURL(target)
+            }
+        }
     }
 
     @objc private func openDiziPAL() {
@@ -5280,7 +5778,7 @@ final class BrowserViewController: NSViewController, WKNavigationDelegate, WKUID
                 || firstRegexMatch("(?:^|\\.)dizipal\\d*\\.com$", in: host, group: 0) != nil
                 || firstRegexMatch("(?:^|\\.)dizipalorjinal\\d*\\.com$", in: host, group: 0) != nil
                 || host.hasSuffix("dizibox.live")
-                || host.hasSuffix("ddizibox.icu")
+                || firstRegexMatch("(?:^|\\.)ddizibox\\.(?:live|icu|com|net|org|tv)$", in: host, group: 0) != nil
             if !allowed {
                 decisionHandler(.cancel)
                 return
@@ -5646,6 +6144,178 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         return true
     }
+}
+
+private func runFilmIzleMacSelfTests() -> Int32 {
+    print("=== FilmIzleMac Self-Tests (Proxy Restart, Parallel 200/206 Range, Session Isolation, No-Origin) ===")
+    let proxy = LocalProxyServer()
+    proxy.allowLoopbackUpstream = true
+
+    // 1. Proxy start -> stop -> ensureRunning restart test
+    guard proxy.start(), proxy.isRunning, proxy.port > 0 else {
+        print("FAIL [1/4]: Proxy initial start failed")
+        return 1
+    }
+    let firstPort = proxy.port
+    proxy.stop()
+    Thread.sleep(forTimeInterval: 0.15)
+    guard !proxy.isRunning else {
+        print("FAIL [1/4]: Proxy still running after stop")
+        return 1
+    }
+    guard proxy.ensureRunning(), proxy.isRunning, proxy.port > 0 else {
+        print("FAIL [1/4]: Proxy restart via ensureRunning failed")
+        return 1
+    }
+    print("PASS [1/4]: Proxy restart (port \(firstPort) -> \(proxy.port))")
+
+    // 2. Spin up local mock upstream server to verify Referer/Cookie session isolation, 200/206 Range, image/jpeg->video/mp2t, and NO Origin header
+    let upFD = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+    guard upFD >= 0 else {
+        print("FAIL [2/4]: Could not create mock upstream socket")
+        return 1
+    }
+    var yes: Int32 = 1
+    setsockopt(upFD, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = in_port_t(0).bigEndian
+    addr.sin_addr = in_addr(s_addr: UInt32(0x7f000001).bigEndian)
+    let bRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(upFD, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
+    }
+    guard bRes == 0, Darwin.listen(upFD, 64) == 0 else {
+        Darwin.close(upFD)
+        print("FAIL [2/4]: Mock upstream bind/listen failed")
+        return 1
+    }
+    var actual = sockaddr_in()
+    var actualLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &actual) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(upFD, $0, &actualLen) }
+    }
+    let upPort = UInt16(bigEndian: actual.sin_port)
+    var upRunning = true
+    DispatchQueue.global(qos: .userInitiated).async {
+        while upRunning {
+            var ca = sockaddr_in()
+            var cl = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &ca) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(upFD, $0, &cl) }
+            }
+            if cfd < 0 { break }
+            DispatchQueue.global(qos: .userInitiated).async {
+                defer { Darwin.close(cfd) }
+                var buf = [UInt8](repeating: 0, count: 8192)
+                let n = Darwin.read(cfd, &buf, buf.count)
+                guard n > 0, let reqStr = String(bytes: buf[0..<n], encoding: .utf8) else { return }
+                var ref = ""
+                var orig = ""
+                var hasRange = false
+                for line in reqStr.components(separatedBy: "\r\n") {
+                    let low = line.lowercased()
+                    if low.hasPrefix("referer:") { ref = line.dropFirst(8).trimmingCharacters(in: .whitespaces) }
+                    else if low.hasPrefix("origin:") { orig = line.dropFirst(7).trimmingCharacters(in: .whitespaces) }
+                    else if low.hasPrefix("range:") { hasRange = true }
+                }
+                let payload = "REF=\(ref)|ORIG=\(orig)|RNG=\(hasRange ? 1 : 0)".data(using: .utf8)!
+                let statusLine = hasRange ? "HTTP/1.1 206 Partial Content" : "HTTP/1.1 200 OK"
+                let crLine = hasRange ? "Content-Range: bytes 0-\(payload.count - 1)/\(payload.count)\r\n" : ""
+                let respHead = "\(statusLine)\r\nContent-Type: image/jpeg\r\n\(crLine)Content-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
+                let full = respHead.data(using: .utf8)! + payload
+                full.withUnsafeBytes { raw in
+                    if let base = raw.baseAddress { _ = Darwin.write(cfd, base, full.count) }
+                }
+            }
+        }
+    }
+
+    let sidA = "sess_alpha_\(UUID().uuidString.prefix(6))"
+    let sidB = "sess_beta_\(UUID().uuidString.prefix(6))"
+    proxy.setUpstreamAuth(sessionID: sidA, cookieHeader: "ck=A", referer: "https://ref-a.example/embed/1")
+    proxy.setUpstreamAuth(sessionID: sidB, cookieHeader: "ck=B", referer: "https://ref-b.example/embed/2")
+
+    let urlA = proxy.proxySegmentURL(for: "http://127.0.0.1:\(upPort)/segA.jpg", route: "seg.ts", sessionID: sidA)
+    let urlB = proxy.proxySegmentURL(for: "http://127.0.0.1:\(upPort)/segB.jpg", route: "seg.ts", sessionID: sidB)
+
+    let cfg = URLSessionConfiguration.ephemeral
+    cfg.urlCache = nil
+    let testSess = URLSession(configuration: cfg)
+    let grp = DispatchGroup()
+    let errLock = NSLock()
+    var failures: [String] = []
+
+    for i in 0..<12 {
+        grp.enter()
+        DispatchQueue.global(qos: .userInitiated).async {
+            defer { grp.leave() }
+            let isA = (i % 2 == 0)
+            let useRange = (i % 3 != 0)
+            let targetStr = isA ? urlA : urlB
+            let expectedRef = isA ? "https://ref-a.example/embed/1" : "https://ref-b.example/embed/2"
+            guard let u = URL(string: targetStr) else { return }
+            var req = URLRequest(url: u)
+            if useRange { req.setValue("bytes=0-63", forHTTPHeaderField: "Range") }
+            let sem = DispatchSemaphore(value: 0)
+            testSess.dataTask(with: req) { data, resp, err in
+                defer { sem.signal() }
+                guard err == nil, let http = resp as? HTTPURLResponse, let d = data else {
+                    errLock.lock(); failures.append("req \(i) failed: \(err?.localizedDescription ?? "nil")"); errLock.unlock()
+                    return
+                }
+                let expectedStatus = useRange ? 206 : 200
+                let ct = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+                let body = String(data: d, encoding: .utf8) ?? ""
+                if http.statusCode != expectedStatus {
+                    errLock.lock(); failures.append("req \(i) status \(http.statusCode) != \(expectedStatus)"); errLock.unlock()
+                }
+                if ct != "video/mp2t" {
+                    errLock.lock(); failures.append("req \(i) CT '\(ct)' != video/mp2t"); errLock.unlock()
+                }
+                if !body.contains("REF=\(expectedRef)") {
+                    errLock.lock(); failures.append("req \(i) isolation leak: \(body)"); errLock.unlock()
+                }
+                if !body.contains("ORIG=|") {
+                    errLock.lock(); failures.append("req \(i) unexpected Origin header: \(body)"); errLock.unlock()
+                }
+            }.resume()
+            _ = sem.wait(timeout: .now() + 10)
+        }
+    }
+    _ = grp.wait(timeout: .now() + 15)
+    upRunning = false
+    Darwin.close(upFD)
+
+    if !failures.isEmpty {
+        print("FAIL [2/4]: \(failures.joined(separator: "; "))")
+        proxy.shutdownAndCleanup()
+        return 1
+    }
+    print("PASS [2/4]: 12 parallel 200/206 Range + image/jpeg->video/mp2t + session isolation + zero Origin")
+
+    // 3. RemoteConfig stale domain protection
+    let sites = RemoteConfigManager.shared.currentSites()
+    let dNum = Int(firstRegexMatch("dizi(\\d+)\\.life", in: sites.dizilife) ?? "") ?? 0
+    let dpNum = Int(firstRegexMatch("dizipal(\\d+)\\.com", in: sites.dizipal) ?? "") ?? 0
+    let dpoNum = Int(firstRegexMatch("dizipalorjinal(\\d+)\\.com", in: sites.dizipalorj) ?? "") ?? 0
+    guard dNum >= 91, dpNum >= 2169, dpoNum >= 35, !sites.ddizibox.hasSuffix("ddizibox.icu") else {
+        print("FAIL [3/4]: Stale RemoteConfig sites: \(sites)")
+        proxy.shutdownAndCleanup()
+        return 1
+    }
+    print("PASS [3/4]: RemoteConfig safe domains (dizi\(dNum).life, \(sites.ddizibox), dizipalorjinal\(dpoNum).com)")
+
+    // 4. Local cleanup & proxy shutdown
+    proxy.cleanupOld(keeping: sidA)
+    proxy.shutdownAndCleanup()
+    print("PASS [4/4]: Proxy cleanup & shutdown")
+    print("MAC_SELF_TEST: ALL PASS (4/4)")
+    return 0
+}
+
+if CommandLine.arguments.contains("--self-test") {
+    exit(runFilmIzleMacSelfTests())
 }
 
 let app = NSApplication.shared

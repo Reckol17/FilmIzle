@@ -29,6 +29,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -486,10 +487,88 @@ class _DoHHTTPSHandler(urllib.request.HTTPSHandler):
         return self.do_open(_DoHHTTPSConnection, req)
 
 
-def _probe_dizi_domain(num: int, timeout: float = 4.0) -> Optional[Tuple[int, str]]:
+_REMOTE_SITES_URL = "https://raw.githubusercontent.com/Reckol17/FilmIzle/main/FilmIzleIOS/sites.json"
+_DEFAULT_SITES: Dict[str, str] = {
+    "hdfilmkedisi": "https://hdfilmkedisi.com",
+    "ddizibox": "https://ddizibox.live",
+    "dizibox": "https://www.dizibox.live",
+    "dizilife": "https://dizi91.life",
+    "dizipal": "https://dizipal2169.com",
+    "dizipalorj": "https://dizipalorjinal35.com",
+}
+_REMOTE_SITES_CACHE: Optional[Tuple[Dict[str, str], float]] = None
+_DOMAIN_MEM_CACHE: Dict[str, Tuple[str, float]] = {}
+_DOMAIN_CACHE_LOCK = threading.Lock()
+
+
+def _pick_higher_numbered_domain(candidate: str, fallback: str, pattern: str) -> str:
+    m_cand = re.search(pattern, candidate or "", flags=re.IGNORECASE)
+    m_fb = re.search(pattern, fallback or "", flags=re.IGNORECASE)
+    cand_num = int(m_cand.group(1)) if m_cand else 0
+    fb_num = int(m_fb.group(1)) if m_fb else 0
+    return candidate if cand_num >= fb_num and candidate else fallback
+
+
+def get_remote_sites(force_refresh: bool = False) -> Dict[str, str]:
+    """Fetch remote sites.json safely without allowing stale remote config to downgrade newer domains."""
+    global _REMOTE_SITES_CACHE
+    now = time.time()
+    with _DOMAIN_CACHE_LOCK:
+        if not force_refresh and _REMOTE_SITES_CACHE and (now - _REMOTE_SITES_CACHE[1] < 600):
+            return dict(_REMOTE_SITES_CACHE[0])
+
+    safe = dict(_DEFAULT_SITES)
+    try:
+        req = urllib.request.Request(
+            _REMOTE_SITES_URL,
+            headers={"User-Agent": DEFAULT_UA, "Accept": "application/json", "Cache-Control": "no-cache"},
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "ignore"))
+        raw_sites = payload.get("sites") if isinstance(payload, dict) else None
+        if isinstance(raw_sites, dict):
+            for key in ("hdfilmkedisi", "ddizibox", "dizibox"):
+                val = str(raw_sites.get(key) or "").strip().rstrip("/")
+                if val.startswith("http"):
+                    if key == "ddizibox" and val.endswith("ddizibox.icu"):
+                        continue
+                    safe[key] = val
+            safe["dizilife"] = _pick_higher_numbered_domain(
+                str(raw_sites.get("dizilife") or "").strip().rstrip("/"),
+                _DEFAULT_SITES["dizilife"],
+                r"dizi(\d+)\.life",
+            )
+            safe["dizipal"] = _pick_higher_numbered_domain(
+                str(raw_sites.get("dizipal") or "").strip().rstrip("/"),
+                _DEFAULT_SITES["dizipal"],
+                r"dizipal(\d+)\.com",
+            )
+            safe["dizipalorj"] = _pick_higher_numbered_domain(
+                str(raw_sites.get("dizipalorj") or "").strip().rstrip("/"),
+                _DEFAULT_SITES["dizipalorj"],
+                r"dizipalorjinal(\d+)\.com",
+            )
+    except Exception:
+        pass
+
+    with _DOMAIN_CACHE_LOCK:
+        _REMOTE_SITES_CACHE = (dict(safe), now)
+    return safe
+
+
+def _probe_dizi_domain(num: int, timeout: float = 4.5) -> Optional[Tuple[int, str]]:
     url = f"https://dizi{num}.life/"
     opener, _ = _build_opener()
-    req = urllib.request.Request(url, headers={"User-Agent": DEFAULT_UA})
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": DEFAULT_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
+        },
+    )
     try:
         with opener.open(req, timeout=timeout) as resp:
             if resp.status != 200:
@@ -507,17 +586,29 @@ def _probe_dizi_domain(num: int, timeout: float = 4.0) -> Optional[Tuple[int, st
 
 
 def find_dizi_domain(start_num: Optional[int] = None) -> str:
-    """Probe active dizi<N>.life domain starting from last working number."""
+    """Probe active dizi<N>.life domain starting from max(saved, remote) number."""
+    now = time.time()
+    if start_num is None:
+        with _DOMAIN_CACHE_LOCK:
+            cached = _DOMAIN_MEM_CACHE.get("dizilife")
+            if cached and (now - cached[1] < 600):
+                return cached[0]
+
     cfg = _load_config()
-    base = int(start_num if start_num is not None else cfg.get("dizi_last_num", 90))
+    remote_str = get_remote_sites().get("dizilife", _DEFAULT_SITES["dizilife"])
+    m_rem = re.search(r"dizi(\d+)\.life", remote_str, flags=re.IGNORECASE)
+    remote_num = int(m_rem.group(1)) if m_rem else 91
+    saved_num = int(cfg.get("dizi_last_num", 0) or 0)
+    base = int(start_num) if start_num is not None else max(saved_num, remote_num)
     candidates = [base] + [base + i for i in range(1, 11)] + [base - i for i in range(1, 4) if base - i > 0]
 
-    # Probe current number first so it wins immediately without redundant requests
     res = _probe_dizi_domain(base)
     if res:
         cfg["dizi_last_num"] = res[0]
         cfg["dizi_last_url"] = res[1]
         _save_config(cfg)
+        with _DOMAIN_CACHE_LOCK:
+            _DOMAIN_MEM_CACHE["dizilife"] = (res[1], now)
         return res[1]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -528,9 +619,56 @@ def find_dizi_domain(start_num: Optional[int] = None) -> str:
                 cfg["dizi_last_num"] = hit[0]
                 cfg["dizi_last_url"] = hit[1]
                 _save_config(cfg)
+                with _DOMAIN_CACHE_LOCK:
+                    _DOMAIN_MEM_CACHE["dizilife"] = (hit[1], now)
                 return hit[1]
 
-    return str(cfg.get("dizi_last_url", f"https://dizi{base}.life/"))
+    return str(cfg.get("dizi_last_url") or f"https://dizi{base}.life/")
+
+
+def find_ddizibox_domain() -> str:
+    """Probe active DDiziBOX domain (ddizibox.live -> ddizibox.icu fallback) with DoH support."""
+    now = time.time()
+    with _DOMAIN_CACHE_LOCK:
+        cached = _DOMAIN_MEM_CACHE.get("ddizibox")
+        if cached and (now - cached[1] < 600):
+            return cached[0]
+
+    configured = get_remote_sites().get("ddizibox", _DEFAULT_SITES["ddizibox"]).rstrip("/")
+    candidates: List[str] = []
+    for c in (configured, "https://ddizibox.live", "https://ddizibox.icu"):
+        c_clean = c.rstrip("/")
+        if c_clean and c_clean not in candidates:
+            candidates.append(c_clean)
+
+    opener, _ = _build_opener()
+    for cand in candidates:
+        url = cand + "/"
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": DEFAULT_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Sec-Fetch-Dest": "document",
+                "Sec-Fetch-Mode": "navigate",
+                "Sec-Fetch-Site": "none",
+            },
+        )
+        try:
+            with opener.open(req, timeout=5.0) as resp:
+                if 200 <= resp.status < 400:
+                    body = resp.read(25000).decode("utf-8", "ignore").lower()
+                    if "ddizibox" in body or "dizibox" in body or "/dizi/" in body:
+                        p = urllib.parse.urlparse(resp.geturl() or url)
+                        resolved = f"{p.scheme}://{p.netloc}/"
+                        with _DOMAIN_CACHE_LOCK:
+                            _DOMAIN_MEM_CACHE["ddizibox"] = (resolved, now)
+                        return resolved
+        except Exception:
+            continue
+
+    fallback = (configured or "https://ddizibox.live") + "/"
+    return fallback
 
 
 def _probe_dizipal_domain(num: int, timeout: float = 5.0) -> Optional[Tuple[int, str]]:
@@ -566,10 +704,20 @@ def _probe_dizipal_domain(num: int, timeout: float = 5.0) -> Optional[Tuple[int,
 
 
 def find_dizipal_domain(start_num: Optional[int] = None) -> str:
-    """Probe active dizipal<N>.com domain starting from last working number."""
+    """Probe active dizipal<N>.com domain starting from max(saved, remote) number."""
+    now = time.time()
+    if start_num is None:
+        with _DOMAIN_CACHE_LOCK:
+            cached = _DOMAIN_MEM_CACHE.get("dizipal")
+            if cached and (now - cached[1] < 600):
+                return cached[0]
+
     cfg = _load_config()
-    raw_base = int(start_num if start_num is not None else cfg.get("dizipal_last_num", 2168))
-    base = raw_base if raw_base >= 2100 else 2168
+    remote_str = get_remote_sites().get("dizipal", _DEFAULT_SITES["dizipal"])
+    m_rem = re.search(r"dizipal(\d+)\.com", remote_str, flags=re.IGNORECASE)
+    remote_num = int(m_rem.group(1)) if m_rem else 2169
+    raw_saved = int(cfg.get("dizipal_last_num", 0) or 0)
+    base = int(start_num) if start_num is not None else max(raw_saved if raw_saved >= 2100 else 2169, remote_num)
     candidates = [base] + [base + i for i in range(1, 11)] + [base - i for i in range(1, 4) if base - i >= 2100]
 
     res = _probe_dizipal_domain(base)
@@ -577,6 +725,8 @@ def find_dizipal_domain(start_num: Optional[int] = None) -> str:
         cfg["dizipal_last_num"] = res[0]
         cfg["dizipal_last_url"] = res[1]
         _save_config(cfg)
+        with _DOMAIN_CACHE_LOCK:
+            _DOMAIN_MEM_CACHE["dizipal"] = (res[1], now)
         return res[1]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -587,9 +737,11 @@ def find_dizipal_domain(start_num: Optional[int] = None) -> str:
                 cfg["dizipal_last_num"] = hit[0]
                 cfg["dizipal_last_url"] = hit[1]
                 _save_config(cfg)
+                with _DOMAIN_CACHE_LOCK:
+                    _DOMAIN_MEM_CACHE["dizipal"] = (hit[1], now)
                 return hit[1]
 
-    return str(cfg.get("dizipal_last_url", f"https://dizipal{base}.com/"))
+    return str(cfg.get("dizipal_last_url") or f"https://dizipal{base}.com/")
 
 
 def _probe_dizipalorjinal_domain(num: int, timeout: float = 5.0) -> Optional[Tuple[int, str]]:
@@ -599,7 +751,10 @@ def _probe_dizipalorjinal_domain(num: int, timeout: float = 5.0) -> Optional[Tup
         url,
         headers={
             "User-Agent": DEFAULT_UA,
-            "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Sec-Fetch-Dest": "document",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "none",
             "Referer": url,
         },
     )
@@ -621,9 +776,20 @@ def _probe_dizipalorjinal_domain(num: int, timeout: float = 5.0) -> Optional[Tup
 
 
 def find_dizipalorjinal_domain(start_num: Optional[int] = None) -> str:
-    """Probe active dizipalorjinal<N>.com domain starting from last working number."""
+    """Probe active dizipalorjinal<N>.com domain starting from max(saved, remote) number."""
+    now = time.time()
+    if start_num is None:
+        with _DOMAIN_CACHE_LOCK:
+            cached = _DOMAIN_MEM_CACHE.get("dizipalorj")
+            if cached and (now - cached[1] < 600):
+                return cached[0]
+
     cfg = _load_config()
-    base = int(start_num if start_num is not None else cfg.get("dizipalorjinal_last_num", 34))
+    remote_str = get_remote_sites().get("dizipalorj", _DEFAULT_SITES["dizipalorj"])
+    m_rem = re.search(r"dizipalorjinal(\d+)\.com", remote_str, flags=re.IGNORECASE)
+    remote_num = int(m_rem.group(1)) if m_rem else 35
+    saved_num = int(cfg.get("dizipalorjinal_last_num", 0) or 0)
+    base = int(start_num) if start_num is not None else max(saved_num if saved_num >= 34 else 35, remote_num)
     candidates = [base] + [base + i for i in range(1, 11)] + [base - i for i in range(1, 4) if base - i > 0]
 
     res = _probe_dizipalorjinal_domain(base)
@@ -631,6 +797,8 @@ def find_dizipalorjinal_domain(start_num: Optional[int] = None) -> str:
         cfg["dizipalorjinal_last_num"] = res[0]
         cfg["dizipalorjinal_last_url"] = res[1]
         _save_config(cfg)
+        with _DOMAIN_CACHE_LOCK:
+            _DOMAIN_MEM_CACHE["dizipalorj"] = (res[1], now)
         return res[1]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
@@ -641,9 +809,11 @@ def find_dizipalorjinal_domain(start_num: Optional[int] = None) -> str:
                 cfg["dizipalorjinal_last_num"] = hit[0]
                 cfg["dizipalorjinal_last_url"] = hit[1]
                 _save_config(cfg)
+                with _DOMAIN_CACHE_LOCK:
+                    _DOMAIN_MEM_CACHE["dizipalorj"] = (hit[1], now)
                 return hit[1]
 
-    return str(cfg.get("dizipalorjinal_last_url", f"https://dizipalorjinal{base}.com/"))
+    return str(cfg.get("dizipalorjinal_last_url") or f"https://dizipalorjinal{base}.com/")
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +852,7 @@ def _build_opener(
     )
     opener.addheaders = [
         ("User-Agent", DEFAULT_UA),
+        ("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
         ("Accept-Language", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7"),
     ]
     return opener, cj
@@ -703,8 +874,20 @@ def _http_get(
     retries: int = 1,
 ) -> Tuple[bytes, str]:
     last_err: Optional[Exception] = None
+    url_host = (urllib.parse.urlparse(url).hostname or "").lower()
+    ref_host = (urllib.parse.urlparse(referer).hostname or "").lower()
+    sec_site = "same-origin" if (url_host and url_host == ref_host) else "cross-site"
     for attempt in range(retries + 1):
-        req = urllib.request.Request(url, headers={"Referer": referer})
+        req = urllib.request.Request(
+            url,
+            headers={
+                "Referer": referer,
+                "Accept": "*/*",
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": sec_site,
+            },
+        )
         try:
             with opener.open(req, timeout=timeout) as resp:
                 ct = resp.headers.get("Content-Type", "")
@@ -1029,6 +1212,7 @@ def _rewrite_variant_playlist(
     server: Optional["LocalHLSServer"],
     base_url: str = BASE_URL,
     force_proxy: bool = False,
+    session_id: Optional[str] = None,
 ) -> Tuple[str, bool]:
     """
     Rewrite segment lines & EXT-X-MAP URIs.
@@ -1048,7 +1232,7 @@ def _rewrite_variant_playlist(
             if m_uri:
                 abs_key = _abs_url(m_uri.group(1), base_url)
                 if server:
-                    proxied_key = server.proxy_url(abs_key, route="seg.key")
+                    proxied_key = server.proxy_url(abs_key, route="seg.key", session_id=session_id)
                     line = re.sub(r'URI="[^"]+"', f'URI="{proxied_key}"', line)
                 else:
                     line = re.sub(r'URI="[^"]+"', f'URI="{abs_key}"', line)
@@ -1058,7 +1242,7 @@ def _rewrite_variant_playlist(
             if m_uri:
                 abs_init = _abs_url(m_uri.group(1), base_url)
                 if server and (force_proxy or "hdfilmkedisi" in abs_init or m_uri.group(1).startswith("/")):
-                    proxied = server.proxy_url(abs_init, route="seg.mp4")
+                    proxied = server.proxy_url(abs_init, route="seg.mp4", session_id=session_id)
                     line = re.sub(r'URI="[^"]+"', f'URI="{proxied}"', line)
                 else:
                     line = re.sub(r'URI="[^"]+"', f'URI="{abs_init}"', line)
@@ -1067,7 +1251,7 @@ def _rewrite_variant_playlist(
             is_rel = not line.startswith(("http://", "https://"))
             abs_seg = _abs_url(line, base_url)
             if server and (force_proxy or is_rel):
-                out.append(server.proxy_url(abs_seg, route=ext_route))
+                out.append(server.proxy_url(abs_seg, route=ext_route, session_id=session_id))
             else:
                 out.append(abs_seg)
         else:
@@ -1138,6 +1322,7 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
     def _handle_seg_proxy(self, query: str, route: str, is_head: bool) -> None:
         params = urllib.parse.parse_qs(query)
         enc = (params.get("u") or [""])[0]
+        session_id = (params.get("s") or [""])[0] or None
         if not enc:
             self._send_bytes(400, "text/plain", b"Missing URL", is_head)
             return
@@ -1151,11 +1336,12 @@ class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             self._send_bytes(400, "text/plain", b"Disallowed URL", is_head)
             return
 
-        headers = {"User-Agent": DEFAULT_UA}
-        if "hdfilmkedisi" in (p.hostname or "") and self.server_ref.cookie_header:
-            headers["Cookie"] = self.server_ref.cookie_header
-        if self.server_ref.embed_referer:
-            headers["Referer"] = self.server_ref.embed_referer
+        cookie_hdr, ref = self.server_ref.get_upstream_auth(session_id)
+        headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+        if "hdfilmkedisi" in (p.hostname or "") and cookie_hdr:
+            headers["Cookie"] = cookie_hdr
+        if ref:
+            headers["Referer"] = ref
         rng = self.headers.get("Range")
         if rng:
             headers["Range"] = rng
@@ -1207,8 +1393,10 @@ class LocalHLSServer:
     def __init__(self, root_dir: Optional[Path] = None) -> None:
         self.root_dir = Path(root_dir) if root_dir else Path(tempfile.gettempdir()) / "FilmIzle"
         self.root_dir.mkdir(parents=True, exist_ok=True)
+        self._auth_lock = threading.Lock()
         self.cookie_header = ""
         self.embed_referer = ""
+        self._session_auth: Dict[str, Tuple[str, str]] = {}
 
         server_self = self
 
@@ -1220,14 +1408,31 @@ class LocalHLSServer:
         self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
         self._thread.start()
 
-    def set_upstream_auth(self, cookie_header: str, embed_referer: str) -> None:
-        self.cookie_header = cookie_header
-        self.embed_referer = embed_referer
+    def set_upstream_auth(
+        self,
+        cookie_header: str,
+        embed_referer: str,
+        session_id: Optional[str] = None,
+    ) -> None:
+        with self._auth_lock:
+            if session_id:
+                self._session_auth[session_id] = (cookie_header, embed_referer)
+            else:
+                self.cookie_header = cookie_header
+                self.embed_referer = embed_referer
+
+    def get_upstream_auth(self, session_id: Optional[str] = None) -> Tuple[str, str]:
+        with self._auth_lock:
+            if session_id and session_id in self._session_auth:
+                return self._session_auth[session_id]
+            return self.cookie_header, self.embed_referer
 
     def url_for(self, session_id: str, filename: str = "master.m3u8") -> str:
         return f"http://127.0.0.1:{self.port}/{session_id}/{urllib.parse.quote(filename)}"
 
-    def proxy_url(self, remote_url: str, route: str = "seg.ts") -> str:
+    def proxy_url(self, remote_url: str, route: str = "seg.ts", session_id: Optional[str] = None) -> str:
+        if session_id:
+            return f"http://127.0.0.1:{self.port}/{route}?s={urllib.parse.quote(session_id, safe='')}&u={_b64u_encode(remote_url)}"
         return f"http://127.0.0.1:{self.port}/{route}?u={_b64u_encode(remote_url)}"
 
     def shutdown(self) -> None:
@@ -1235,6 +1440,11 @@ class LocalHLSServer:
         self._server.server_close()
 
     def cleanup_old(self, keep_session_id: Optional[str] = None) -> None:
+        with self._auth_lock:
+            if keep_session_id:
+                self._session_auth = {k: v for k, v in self._session_auth.items() if k == keep_session_id}
+            else:
+                self._session_auth.clear()
         for child in self.root_dir.iterdir():
             if not child.is_dir():
                 continue
@@ -1311,10 +1521,13 @@ def _build_hls_bundle(
     output_root: Optional[Path],
     server: Optional[LocalHLSServer],
     force_proxy: bool = False,
+    cookie_header: str = "",
 ) -> dict:
     root = Path(output_root) if output_root else (server.root_dir if server else Path(tempfile.gettempdir()) / "FilmIzle")
     root.mkdir(parents=True, exist_ok=True)
-    session_id = f"{_slugify(slug)}_{int(time.time())}"
+    session_id = f"{_slugify(slug)}_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    if server:
+        server.set_upstream_auth(cookie_header, embed_url, session_id=session_id)
     bundle_dir = root / session_id
     bundle_dir.mkdir(parents=True, exist_ok=True)
 
@@ -1338,6 +1551,7 @@ def _build_hls_bundle(
                     server,
                     base_url=audio_url,
                     force_proxy=force_proxy,
+                    session_id=session_id,
                 )
                 uses_fmp4 = uses_fmp4 or a_fmp4
                 local_name = f"audio_{len(audio_entries)}.m3u8"
@@ -1382,6 +1596,7 @@ def _build_hls_bundle(
                 server,
                 base_url=master_base_url,
                 force_proxy=force_proxy,
+                session_id=session_id,
             )
             uses_fmp4 = uses_fmp4 or v_fmp4
             (bundle_dir / "video_0.m3u8").write_text(rewritten_video, encoding="utf-8")
@@ -1417,6 +1632,8 @@ def _build_hls_bundle(
                 "subtitles": subtitles,
                 "uses_fmp4": uses_fmp4,
                 "max_height": max_height,
+                "embed_referer": embed_url,
+                "cookie_header": cookie_header,
             }
         raise ExtractionError("Master listede video kalitesi bulunamadi.")
 
@@ -1441,6 +1658,7 @@ def _build_hls_bundle(
             server,
             base_url=variant_url,
             force_proxy=force_proxy,
+            session_id=session_id,
         )
         uses_fmp4 = uses_fmp4 or v_fmp4
         local_name = f"video_{v_idx}.m3u8"
@@ -1480,6 +1698,8 @@ def _build_hls_bundle(
         "subtitles": subtitles,
         "uses_fmp4": uses_fmp4,
         "max_height": max_height,
+        "embed_referer": embed_url,
+        "cookie_header": cookie_header,
     }
 
 
@@ -1528,9 +1748,6 @@ def _extract_dizi_life(
         except json.JSONDecodeError:
             pass
 
-    if server:
-        server.set_upstream_auth("", player_url)
-
     master_bytes, _ = _http_get(opener, master_url, referer=player_url, timeout=15, retries=1)
     master_text = master_bytes.decode("utf-8", "ignore")
     if not master_text.lstrip().startswith("#EXTM3U"):
@@ -1553,6 +1770,7 @@ def _extract_dizi_life(
         output_root=output_root,
         server=server,
         force_proxy=True,
+        cookie_header="",
     )
 
 
@@ -1718,7 +1936,7 @@ def search_catalog(query: str, cookies: Optional[Dict[str, str]] = None) -> List
     def _search_ddizibox() -> List[dict]:
         try:
             opener, _ = _build_opener()
-            base = "https://ddizibox.icu"
+            base = find_ddizibox_domain().rstrip("/")
             url = f"{base}/ara?q={urllib.parse.quote(q)}"
             data, _ = _http_get(opener, url, referer=base + "/", timeout=12, retries=0)
             items = _parse_dizi_cards(data.decode("utf-8", "ignore"), base + "/", search_only=False)
@@ -1834,8 +2052,9 @@ def get_dizi_home(cookies: Optional[Dict[str, str]] = None) -> List[dict]:
     except Exception:
         pass
     try:
-        data, _ = _http_get(opener, "https://ddizibox.icu/", referer="https://ddizibox.icu/", timeout=12, retries=0)
-        db_items = _parse_dizi_cards(data.decode("utf-8", "ignore"), "https://ddizibox.icu/", search_only=False)[:18]
+        dd_url = find_ddizibox_domain()
+        data, _ = _http_get(opener, dd_url, referer=dd_url, timeout=12, retries=0)
+        db_items = _parse_dizi_cards(data.decode("utf-8", "ignore"), dd_url, search_only=False)[:18]
         for it in db_items:
             it["meta"] = (it.get("meta") + " · DDiziBOX").strip(" ·")
     except Exception:
@@ -2219,9 +2438,6 @@ def _extract_dizibox(
         if t:
             title = t
 
-    if server:
-        server.set_upstream_auth("", embed_url)
-
     master_bytes, _ = _http_get(opener, master_url, referer=embed_url, timeout=15, retries=1)
     master_text = master_bytes.decode("utf-8", "ignore")
     if not master_text.lstrip().startswith("#EXTM3U"):
@@ -2244,6 +2460,7 @@ def _extract_dizibox(
         output_root=output_root,
         server=server,
         force_proxy=True,
+        cookie_header="",
     )
 
 
@@ -2302,9 +2519,6 @@ def _extract_ddizibox_icu(
         if t:
             title = t
 
-    if server:
-        server.set_upstream_auth("", player_url)
-
     master_bytes, _ = _http_get(opener, stream_url, referer=player_url, timeout=15, retries=1)
     master_text = master_bytes.decode("utf-8", "ignore")
     if not master_text.lstrip().startswith("#EXTM3U"):
@@ -2327,6 +2541,7 @@ def _extract_ddizibox_icu(
         output_root=output_root,
         server=server,
         force_proxy=True,
+        cookie_header="",
     )
 
 
@@ -2576,9 +2791,6 @@ def _extract_dizipalorjinal(
         if raw_t:
             title = raw_t
 
-    if server:
-        server.set_upstream_auth("", player_url)
-
     master_bytes, _ = _http_get(opener, master_url, referer=player_url, timeout=15, retries=1)
     master_text = master_bytes.decode("utf-8", "ignore")
     if not master_text.lstrip().startswith("#EXTM3U"):
@@ -2601,6 +2813,7 @@ def _extract_dizipalorjinal(
         output_root=output_root,
         server=server,
         force_proxy=True,
+        cookie_header="",
     )
 
 
@@ -2636,9 +2849,6 @@ def _extract_dizipal(
         if raw_t:
             title = raw_t
 
-    if server:
-        server.set_upstream_auth("", player_url)
-
     master_bytes, _ = _http_get(opener, master_url, referer=player_url, timeout=15, retries=1)
     master_text = master_bytes.decode("utf-8", "ignore")
     if not master_text.lstrip().startswith("#EXTM3U"):
@@ -2661,6 +2871,7 @@ def _extract_dizipal(
         output_root=output_root,
         server=server,
         force_proxy=True,
+        cookie_header="",
     )
 
 
@@ -2833,11 +3044,13 @@ def list_stream_sources(
                 server=None,
             )
             bdir = Path(res["bundle_dir"])
-            healthy = _verify_first_segment(bdir, None)
+            ref = res.get("embed_referer", "")
+            ck = res.get("cookie_header", "")
+            healthy = _verify_first_segment(bdir, None, referer=ref, cookie_header=ck)
             q_str = (res.get("qualities") or ["0x0"])[0]
             qm = re.match(r"(\d+)x(\d+)", q_str)
             w, h = (int(qm.group(1)), int(qm.group(2))) if qm else (0, 0)
-            kbps = _measure_bundle_bitrate_kbps(bdir) if healthy else 0
+            kbps = _measure_bundle_bitrate_kbps(bdir, referer=ref) if healthy else 0
             return {
                 "url": u,
                 "source": res.get("source_label") or src_name,
@@ -2886,7 +3099,12 @@ def list_stream_sources(
     return results
 
 
-def _verify_first_segment(bundle_dir: Path, server: Optional[LocalHLSServer]) -> bool:
+def _verify_first_segment(
+    bundle_dir: Path,
+    server: Optional[LocalHLSServer],
+    referer: str = "",
+    cookie_header: str = "",
+) -> bool:
     v_path = bundle_dir / "video_0.m3u8"
     if not v_path.is_file():
         return True
@@ -2896,12 +3114,17 @@ def _verify_first_segment(bundle_dir: Path, server: Optional[LocalHLSServer]) ->
     )
     if not first_seg:
         return True
-    headers = {"User-Agent": DEFAULT_UA, "Range": "bytes=0-1023"}
-    if not first_seg.startswith("http://127.0.0.1") and server and server.embed_referer:
-        headers["Referer"] = server.embed_referer
+    headers = {"User-Agent": DEFAULT_UA, "Accept": "*/*", "Range": "bytes=0-1023"}
+    if not first_seg.startswith("http://127.0.0.1"):
+        eff_ref = referer or (server.embed_referer if server else "")
+        if eff_ref:
+            headers["Referer"] = eff_ref
+        if cookie_header and "hdfilmkedisi" in first_seg.lower():
+            headers["Cookie"] = cookie_header
     try:
+        opener, _ = _build_opener()
         req = urllib.request.Request(first_seg, headers=headers)
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with opener.open(req, timeout=8) as resp:
             return 200 <= resp.status < 400
     except Exception:
         return False
@@ -2931,8 +3154,10 @@ def extract_best_movie(
             cookies=cookies,
             server=server,
         )
-        if not _verify_first_segment(Path(res["bundle_dir"]), server):
+        if not _verify_first_segment(Path(res["bundle_dir"]), server, referer=res.get("embed_referer", ""), cookie_header=res.get("cookie_header", "")):
             raise ExtractionError(f"{res.get('source_label', 'Kaynak')} video sunucusu su an hata veriyor (502/donma).")
+        if server:
+            server.set_upstream_auth(res.get("cookie_header", ""), res.get("embed_referer", ""), session_id=res.get("session_id"))
         res["compared_count"] = 1
         res["watch_meta"] = watch_meta or {"title": res.get("title", ""), "url": clean_urls[0], "urls": clean_urls, "kind": "film"}
         return res
@@ -2953,9 +3178,11 @@ def extract_best_movie(
                 cookies=cookies,
                 server=server,
             )
-            if not _verify_first_segment(Path(res["bundle_dir"]), server):
+            if not _verify_first_segment(Path(res["bundle_dir"]), server, referer=res.get("embed_referer", ""), cookie_header=res.get("cookie_header", "")):
                 last_err = ExtractionError(f"{res.get('source_label', 'Kaynak')} video sunucusu su an hata veriyor.")
                 continue
+            if server:
+                server.set_upstream_auth(res.get("cookie_header", ""), res.get("embed_referer", ""), session_id=res.get("session_id"))
             res["compared_count"] = len(clean_urls)
             res["watch_key"] = (watch_meta or {}).get("watch_key") or make_watch_key(clean_urls, res.get("title", ""))
             res["watch_meta"] = watch_meta or {"title": res.get("title", ""), "url": clean_urls[0], "urls": clean_urls, "kind": "film"}
@@ -3054,9 +3281,7 @@ def extract_movie(
     embed_url = _abs_url(str(play_resp["src"]))
     embed_bytes, _ = _http_get(opener, embed_url, referer=clean_url, timeout=15, retries=1)
     embed_html = embed_bytes.decode("utf-8", "ignore")
-
-    if server:
-        server.set_upstream_auth(_cookie_header(cj), embed_url)
+    hfk_cookie_hdr = _cookie_header(cj)
 
     master_rel, text_tracks = _parse_embed_payload(embed_html)
     master_text = None
@@ -3101,7 +3326,8 @@ def extract_movie(
         lock_single_variant=lock_single_variant,
         output_root=output_root,
         server=server,
-        force_proxy=False,
+        force_proxy=True,
+        cookie_header=hfk_cookie_hdr,
     )
 
 

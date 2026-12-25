@@ -25,6 +25,7 @@ from extractor import (
     dismiss_watch_progress,
     extract_best_movie,
     extract_movie,
+    find_ddizibox_domain,
     find_dizi_domain,
     find_dizipal_domain,
     find_dizipalorjinal_domain,
@@ -63,7 +64,7 @@ INJECT_BAR_JS = r"""
                 h.endsWith('hdfilmkedisi.com') ||
                 /(?:^|\.)dizi\d*\.life$/.test(h) ||
                 h.endsWith('dizibox.live') ||
-                h.endsWith('ddizibox.icu') ||
+                /(?:^|\.)ddizibox\.(?:live|icu|com|net|org|tv)$/.test(h) ||
                 /(?:^|\.)dizipal\d*\.com$/.test(h) ||
                 /(?:^|\.)dizipalorjinal\d*\.com$/.test(h)
             );
@@ -169,10 +170,10 @@ INJECT_BAR_JS = r"""
         if (!val) return;
         if (val === 'hfk') { location.href = 'https://hdfilmkedisi.com/'; return; }
         if (val === 'dbox') { location.href = 'https://www.dizibox.live/'; return; }
-        if (val === 'ddbox') { location.href = 'https://ddizibox.icu/'; return; }
         setStatus('Guncel adres araniyor...', false);
         try {
-            if (val === 'dizi') location.href = await window.pywebview.api.resolve_dizi_url();
+            if (val === 'ddbox') location.href = await window.pywebview.api.resolve_ddizibox_url();
+            else if (val === 'dizi') location.href = await window.pywebview.api.resolve_dizi_url();
             else if (val === 'dizipal') location.href = await window.pywebview.api.resolve_dizipal_url();
             else if (val === 'dizipalorj') location.href = await window.pywebview.api.resolve_dizipalorjinal_url();
         } catch (err) {
@@ -859,9 +860,9 @@ document.getElementById('siteSelect').onchange = async (e) => {
   if (!val) return;
   if (val === 'hfk') { location.href = 'https://hdfilmkedisi.com/'; return; }
   if (val === 'dbox') { location.href = 'https://www.dizibox.live/'; return; }
-  if (val === 'ddbox') { location.href = 'https://ddizibox.icu/'; return; }
   setStatus('Guncel site adresi araniyor...', '');
-  if (val === 'dizi') location.href = await window.pywebview.api.resolve_dizi_url();
+  if (val === 'ddbox') location.href = await window.pywebview.api.resolve_ddizibox_url();
+  else if (val === 'dizi') location.href = await window.pywebview.api.resolve_dizi_url();
   else if (val === 'dizipal') location.href = await window.pywebview.api.resolve_dizipal_url();
   else if (val === 'dizipalorj') location.href = await window.pywebview.api.resolve_dizipalorjinal_url();
 };
@@ -950,6 +951,9 @@ class BridgeAPI:
             except Exception:
                 continue
         return cookies or None
+
+    def resolve_ddizibox_url(self) -> str:
+        return find_ddizibox_domain()
 
     def resolve_dizi_url(self) -> str:
         return find_dizi_domain()
@@ -1102,6 +1106,11 @@ class BridgeAPI:
                     cookies=cookies,
                     server=self._server,
                     watch_meta=watch_meta,
+                )
+                self._server.set_upstream_auth(
+                    result.get("cookie_header", ""),
+                    result.get("embed_referer", ""),
+                    session_id=result.get("session_id"),
                 )
                 self._server.cleanup_old(keep_session_id=result["session_id"])
                 player_type, proc = launch_player(

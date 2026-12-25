@@ -1,0 +1,99 @@
+name: Build and Test FilmIzleMac (.app)
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'FilmIzleMac/**'
+      - '.github/workflows/build-mac-app.yml'
+  workflow_dispatch:
+
+jobs:
+  build-mac:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compile FilmIzle.app (Swift Release)
+        working-directory: FilmIzleMac
+        run: |
+          mkdir -p build/FilmIzle.app/Contents/MacOS build/FilmIzle.app/Contents/Resources
+
+          if [ -f "AppIcon.png" ]; then
+            ICONSET_DIR=".AppIcon.iconset"
+            rm -rf "$ICONSET_DIR"
+            mkdir -p "$ICONSET_DIR"
+            sips -z 16 16     AppIcon.png --out "$ICONSET_DIR/icon_16x16.png" >/dev/null
+            sips -z 32 32     AppIcon.png --out "$ICONSET_DIR/icon_16x16@2x.png" >/dev/null
+            sips -z 32 32     AppIcon.png --out "$ICONSET_DIR/icon_32x32.png" >/dev/null
+            sips -z 64 64     AppIcon.png --out "$ICONSET_DIR/icon_32x32@2x.png" >/dev/null
+            sips -z 128 128   AppIcon.png --out "$ICONSET_DIR/icon_128x128.png" >/dev/null
+            sips -z 256 256   AppIcon.png --out "$ICONSET_DIR/icon_128x128@2x.png" >/dev/null
+            sips -z 256 256   AppIcon.png --out "$ICONSET_DIR/icon_256x256.png" >/dev/null
+            sips -z 512 512   AppIcon.png --out "$ICONSET_DIR/icon_256x256@2x.png" >/dev/null
+            sips -z 512 512   AppIcon.png --out "$ICONSET_DIR/icon_512x512.png" >/dev/null
+            cp AppIcon.png "$ICONSET_DIR/icon_512x512@2x.png"
+            iconutil -c icns "$ICONSET_DIR" -o build/FilmIzle.app/Contents/Resources/AppIcon.icns
+            rm -rf "$ICONSET_DIR"
+          fi
+
+          cat > build/FilmIzle.app/Contents/Info.plist << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key>
+              <string>FilmIzle</string>
+              <key>CFBundleIconFile</key>
+              <string>AppIcon</string>
+              <key>CFBundleIdentifier</key>
+              <string>com.local.filmizle</string>
+              <key>CFBundleName</key>
+              <string>FilmIzle</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>CFBundleShortVersionString</key>
+              <string>2.2</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>10.15</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+              <key>NSAppTransportSecurity</key>
+              <dict>
+                  <key>NSAllowsLocalNetworking</key>
+                  <true/>
+              </dict>
+          </dict>
+          </plist>
+          EOF
+
+          printf "APPL????" > build/FilmIzle.app/Contents/PkgInfo
+
+          swiftc FilmIzle.swift \
+            -O \
+            -o build/FilmIzle.app/Contents/MacOS/FilmIzle \
+            -framework Cocoa \
+            -framework WebKit \
+            -framework AVFoundation \
+            -framework QuartzCore
+
+          chmod +x build/FilmIzle.app/Contents/MacOS/FilmIzle
+          codesign --force --deep --sign - build/FilmIzle.app
+
+      - name: Run Proxy Restart, Parallel 200/206 Range & Session Isolation Self-Tests
+        working-directory: FilmIzleMac
+        run: |
+          ./build/FilmIzle.app/Contents/MacOS/FilmIzle --self-test
+
+      - name: Package FilmIzleMac.zip
+        working-directory: FilmIzleMac/build
+        run: |
+          zip -qry FilmIzleMac.zip FilmIzle.app
+
+      - name: Upload FilmIzleMac Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FilmIzleMac-app
+          path: FilmIzleMac/build/FilmIzleMac.zip
+          retention-days: 30
