@@ -1,0 +1,36 @@
+FilmIzle (macOS / 2014 MacBook Pro - Ozel Dahili Oynatici v2.1)
+===============================================================
+
+VLC, IINA, mpv, Homebrew, Python veya yt-dlp GEREKTIRMEZ.
+Dogrudan macOS'un kendi AVPlayer + VideoToolbox donanim motoruyla calisir.
+
+SITELER:
+1. HDFilmKedisi (Varsayilan):
+   - Ozel sinema oynaticisina aktarir ("▶ İzle").
+   - Max 2K (2560x1600) icindeki EN YUKSEK TEK kaliteye kilitlenir ve degismez.
+   - Kedi Player (MPEG-TS) + Kedi Yedek (fMP4) + /api/stream ve /api/subtitle
+     altyazilarini otomatik destekler.
+   - Sadece gerekli kontroller: Oynat/Duraklat, -10/+10 sn, Ses, Tam Ekran,
+     Dublaj/Orijinal ses secimi ve Altyazi Ac/Kapa.
+2. Dizi.life (Otomatik Guncel Adres):
+   - Ust bardaki "Dizi.life" butonuna basinca guncel diziXX.life adresini
+     (orn. dizi90.life, dizi91.life...) otomatik bulur ve hatirlar.
+   - Oynaticisi sifreli oldugu icin dogrudan pencere icinde reklamsiz
+     (pop-up engelli) oynatilir.
+
+KURULUM (MacBook Pro Uzerinde):
+1. Bu klasoru Indirilenler (Downloads) klasorune cikar.
+2. Terminal'i acip su komutu yapistir ve Enter'a bas:
+
+   chmod +x ~/Downloads/FilmIzleMac/kurulum.command && ~/Downloads/FilmIzleMac/kurulum.command
+
+   (Xcode Command Line Tools kurulumu cikarsa kurup ayni komutu tekrar calistir.)
+3. Masaustunde olusan "FilmIzle.app" uygulamasina cift tikla (uyari verirse Sag tik -> Ac).
+
+KISAYOLLAR (Oynatici Icinde):
+- Space          : Oynat / Duraklat
+- Sol / Sag Ok   : -10 sn / +10 sn
+- Yukari / Asagi : Ses
+- M              : Sessiz
+- F / Cift Tik   : Tam Ekran
+- Cmd+Q          : Kapat

@@ -1,0 +1,19 @@
+FilmIzle (Windows Deneme Surumu v2.1 - HDFilmKedisi + Dizi.life)
+=================================================================
+
+HIZLI KULLANIM (3 ADIM):
+1. Bu klasoru Windows bilgisayarinda bir yere cikar.
+2. "BASLAT.bat" dosyasina cift tikla.
+3. Ust bardan site sec:
+   - HDFilmKedisi : Filme tiklayip "▶ Izle" butonuna bas. Otomatik olarak
+                    max 2K (2560x1600) icindeki EN YUKSEK TEK kaliteye kilitlenir,
+                    Kedi Player + Kedi Yedek + tum altyazilari destekler.
+   - Dizi.life    : Guncel diziXX.life adresini (orn. dizi90.life, dizi91.life...)
+                    otomatik bulur; pencere icinde pop-up engelli oynatir.
+
+PENCERE OLMADAN HIZLI TEST:
+  python test_cli.py https://hdfilmkedisi.com/film/suikast-treni
+  python test_cli.py https://hdfilmkedisi.com/film/davet
+
+ONEMLI:
+- Izlerken uygulamayi (kucuk pencereyi) kapatma, simge durumuna kucultebilirsin.

@@ -1,0 +1,12 @@
+githubtoken.txt
+githubtoken*.txt
+*.token
+.env
+.env.*
+*.ipa
+*.zip
+__pycache__/
+*.pyc
+.DS_Store
+FilmIzleIOS/build/
+FilmIzleIOS/*.xcodeproj/
